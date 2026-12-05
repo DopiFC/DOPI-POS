@@ -2,7 +2,30 @@
 <html lang="vi">
   <head>
     <meta charset="UTF-8" />
+    <!-- GH_PAGES_ROOT_REDIRECT_START -->
+    <script>
+      (function () {
+        var path = window.location.pathname || '/';
+        if (!/\/docs(\/|$)/.test(path)) {
+          var base = path.endsWith('/')
+            ? path
+            : /\.html?$/i.test(path)
+              ? path.replace(/\/[^/]*$/, '/')
+              : path + '/';
+          window.location.replace(base + 'docs/' + window.location.search + window.location.hash);
+        }
+      })();
+    </script>
+    <noscript>
+      <meta http-equiv="refresh" content="0; url=./docs/" />
+    </noscript>
+    <!-- GH_PAGES_ROOT_REDIRECT_END -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230F172A'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='Inter,sans-serif' font-weight='800' font-size='15' fill='%23FFFFFF'%3ED%3C/text%3E%3C/svg%3E"
+    />
     <title>DOPI POS — Quản lý Bán hàng FnB Thời gian thực</title>
     <meta
       name="description"

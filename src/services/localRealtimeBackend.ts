@@ -385,17 +385,30 @@ class LocalRealtimeBackend implements DopiBackend {
   }
 
   async loginWithGoogle(): Promise<AuthSession> {
+    const email = normalizeEmail(SUPER_ADMIN_EMAIL);
+    const db = readDb();
+    const existing = db.accounts[email];
+    if (existing && db.stores[existing.storeId]) {
+      const storeCode = db.stores[existing.storeId].store.storeCode;
+      const session: AuthSession = {
+        uid: existing.uid,
+        email,
+        name: existing.name,
+        role: 'super_admin',
+        storeId: existing.storeId,
+        storeCode,
+        isSuperAdmin: true,
+        emailVerified: true,
+      };
+      this.saveSession(session);
+      return session;
+    }
     return this.registerOwner({
       email: SUPER_ADMIN_EMAIL,
       password: 'google_oauth_local',
       storeName: 'DOPI Coffee & Tea',
       ownerName: 'Quản trị DOPI',
-    }).catch(() =>
-      this.loginOwner({
-        email: SUPER_ADMIN_EMAIL,
-        password: 'google_oauth_local',
-      })
-    );
+    });
   }
 
   async loginStaff(params: { storeCode: string; email: string; phone: string }): Promise<AuthSession> {
