@@ -214,7 +214,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
             </div>
             <p className="mt-1 text-xs text-slate-500 leading-relaxed">
               {ownerMode === 'register'
-                ? 'Tặng ngay 24h dùng thử trọn bộ Master Business và cấp ID Quán riêng.'
+                ? 'Cần xác nhận qua email thật để tránh spam tài khoản ảo · Tặng 24h dùng thử Master Business.'
                 : 'Quản lý sơ đồ bàn, đa kênh App, công nợ, kho & lợi nhuận ròng.'}
             </p>
 

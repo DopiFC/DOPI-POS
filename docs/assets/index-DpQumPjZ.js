@@ -1,5 +1,15 @@
 // \0rolldown/runtime.js
+var __defProp = Object.defineProperty;
 var __commonJSMin = (cb, mod) => () => (mod || (cb((mod = { exports: {} }).exports, mod, mod.exports), cb = null), mod.exports);
+var __exportAll = (all, flags) => {
+	let target = Object.setPrototypeOf({}, null);
+	for (var name in all) __defProp(target, name, {
+		get: all[name],
+		enumerable: true
+	});
+	if (!(flags & 1)) __defProp(target, Symbol.toStringTag, { value: "Module" });
+	return flags & 2 ? target : Object.preventExtensions(target);
+};
 // \0vite/modulepreload-polyfill.js
 (function polyfill() {
 	const relList = document.createElement("link").relList;
@@ -13213,8 +13223,42 @@ var X$1 = createLucideIcon("x", [["path", {
 	d: "m6 6 12 12",
 	key: "d8bk6v"
 }]]);
-// src/config/firebaseConfig.ts
+// firebase-applet-config.json
 var import_client = require_client();
+var firebase_applet_config_exports = /* @__PURE__ */ __exportAll({
+	apiKey: () => apiKey,
+	appId: () => appId,
+	authDomain: () => authDomain,
+	default: () => firebase_applet_config_default,
+	firestoreDatabaseId: () => firestoreDatabaseId,
+	measurementId: () => "",
+	messagingSenderId: () => messagingSenderId,
+	oAuthClientId: () => oAuthClientId,
+	projectId: () => projectId,
+	recaptchaSiteKey: () => "",
+	storageBucket: () => storageBucket
+});
+var projectId = "gen-lang-client-0806175489";
+var appId = "1:39643505005:web:78d1147eeb30b777aa3a64";
+var apiKey = "AIzaSyBNR0Z43AnraGQoZWlPw8GNlxyUbvM5EKE";
+var authDomain = "gen-lang-client-0806175489.firebaseapp.com";
+var firestoreDatabaseId = "ai-studio-dopipos-8e9e3a01-8833-4b3f-a4b4-29686b6f3247";
+var storageBucket = "gen-lang-client-0806175489.firebasestorage.app";
+var messagingSenderId = "39643505005";
+var oAuthClientId = "39643505005-chh6leav468ssh86u5hqcuocdkf7ir3n.apps.googleusercontent.com";
+var firebase_applet_config_default = {
+	projectId,
+	appId,
+	apiKey,
+	authDomain,
+	firestoreDatabaseId,
+	storageBucket,
+	messagingSenderId,
+	measurementId: "",
+	oAuthClientId,
+	recaptchaSiteKey: ""
+};
+// src/config/firebaseConfig.ts
 function cleanEnvStr(val) {
 	return typeof val === "string" ? val.trim() : "";
 }
@@ -13241,7 +13285,7 @@ function resolveFirebaseConfig(env = {}, localFallback = {}) {
 		measurementId: cleanEnvStr(env.VITE_FIREBASE_MEASUREMENT_ID) || cleanEnvStr(jsonSecret.measurementId) || cleanEnvStr(localFallback.measurementId) || void 0
 	};
 }
-var localConfigModules = typeof import.meta !== "undefined" && typeof import.meta.glob === "function" ? /* #__PURE__ */ Object.assign({}) : {};
+var localConfigModules = typeof import.meta !== "undefined" && typeof import.meta.glob === "function" ? /* #__PURE__ */ Object.assign({ "/firebase-applet-config.json": firebase_applet_config_exports }) : {};
 var localAppletConfig = Object.values(localConfigModules)[0]?.default ?? {};
 var firebaseConfig = resolveFirebaseConfig(typeof import.meta !== "undefined" && {
 	"BASE_URL": "./",
@@ -57136,12 +57180,31 @@ var STAFF_SESSION_KEY = "dopi_pos_firebase_staff_session_v2";
 function normalizeStaffRole$1(raw) {
 	return raw === "cashier" ? "cashier" : "order";
 }
+var PENDING_STORE_NAME_PREFIX = "dopi_pos_pending_store_name_";
+function savePendingStoreName(uid, storeName) {
+	try {
+		const clean = storeName.trim();
+		if (clean) localStorage.setItem(`${PENDING_STORE_NAME_PREFIX}${uid}`, clean);
+	} catch {}
+}
+function consumePendingStoreName(uid) {
+	try {
+		const key = `${PENDING_STORE_NAME_PREFIX}${uid}`;
+		const val = localStorage.getItem(key)?.trim();
+		if (val) {
+			localStorage.removeItem(key);
+			return val;
+		}
+	} catch {}
+}
 function mapFirebaseAuthError(err) {
 	const code = err?.code || "";
-	if (code === "auth/operation-not-allowed" || code === "auth/configuration-not-found") return /* @__PURE__ */ new Error("Phương thức Email/Mật khẩu chưa được bật. Vui lòng sử dụng nút \"Đăng nhập nhanh với Google\".");
+	if (code === "auth/operation-not-allowed" || code === "auth/configuration-not-found") return /* @__PURE__ */ new Error("Phương thức Email/Mật khẩu chưa được bật. Vui lòng sử dụng nút \"Tiếp tục với Google\".");
 	if (code === "auth/email-already-in-use") return /* @__PURE__ */ new Error("Email này đã được đăng ký. Vui lòng chuyển sang Đăng nhập.");
+	if (code === "auth/invalid-email") return /* @__PURE__ */ new Error("Địa chỉ email không đúng định dạng. Vui lòng kiểm tra lại.");
 	if (code === "auth/invalid-credential" || code === "auth/wrong-password" || code === "auth/user-not-found") return /* @__PURE__ */ new Error("Email hoặc mật khẩu không chính xác.");
 	if (code === "auth/weak-password") return /* @__PURE__ */ new Error("Mật khẩu phải có ít nhất 6 ký tự.");
+	if (code === "auth/too-many-requests") return /* @__PURE__ */ new Error("Bạn đã gửi yêu cầu quá nhiều lần. Vui lòng đợi vài phút rồi thử lại.");
 	if (code === "auth/popup-closed-by-user") return /* @__PURE__ */ new Error("Bạn đã đóng cửa sổ đăng nhập Google.");
 	return err instanceof Error ? err : /* @__PURE__ */ new Error("Đăng nhập thất bại. Vui lòng thử lại.");
 }
@@ -57336,9 +57399,21 @@ var FirebaseBackend = class {
 			});
 		});
 		if (!user || user.isAnonymous || !user.email) return null;
-		const { storeId, storeCode } = await this.ensureOwnerStore(db, user);
+		await user.reload().catch(() => {});
 		const email = normalizeEmail(user.email);
 		const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
+		if (!user.emailVerified) return {
+			uid: user.uid,
+			email,
+			name: user.displayName || email.split("@")[0],
+			role: isSuperAdmin ? "super_admin" : "owner",
+			storeId: "",
+			isSuperAdmin,
+			emailVerified: false
+		};
+		await user.getIdToken(true).catch(() => {});
+		const pendingStoreName = consumePendingStoreName(user.uid);
+		const { storeId, storeCode } = await this.ensureOwnerStore(db, user, pendingStoreName);
 		return {
 			uid: user.uid,
 			email,
@@ -57347,25 +57422,25 @@ var FirebaseBackend = class {
 			storeId,
 			storeCode,
 			isSuperAdmin,
-			emailVerified: Boolean(user.emailVerified)
+			emailVerified: true
 		};
 	}
 	async registerOwner(params) {
-		const { auth, db } = this.ensureInit();
+		const { auth } = this.ensureInit();
 		const email = normalizeEmail(params.email);
 		try {
 			const cred = await createUserWithEmailAndPassword(auth, email, params.password);
 			if (params.ownerName.trim()) await updateProfile(cred.user, { displayName: params.ownerName.trim() });
 			localStorage.removeItem(STAFF_SESSION_KEY);
-			const { storeId, storeCode } = await this.ensureOwnerStore(db, cred.user, params.storeName);
+			savePendingStoreName(cred.user.uid, params.storeName);
+			await sendEmailVerification(cred.user).catch(() => {});
 			const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
 			return {
 				uid: cred.user.uid,
 				email,
 				name: params.ownerName.trim() || email.split("@")[0],
 				role: isSuperAdmin ? "super_admin" : "owner",
-				storeId,
-				storeCode,
+				storeId: "",
 				isSuperAdmin,
 				emailVerified: Boolean(cred.user.emailVerified)
 			};
@@ -57379,8 +57454,20 @@ var FirebaseBackend = class {
 		try {
 			const cred = await signInWithEmailAndPassword(auth, email, params.password);
 			localStorage.removeItem(STAFF_SESSION_KEY);
-			const { storeId, storeCode } = await this.ensureOwnerStore(db, cred.user);
+			await cred.user.reload().catch(() => {});
 			const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
+			if (!cred.user.emailVerified) return {
+				uid: cred.user.uid,
+				email,
+				name: cred.user.displayName || email.split("@")[0],
+				role: isSuperAdmin ? "super_admin" : "owner",
+				storeId: "",
+				isSuperAdmin,
+				emailVerified: false
+			};
+			await cred.user.getIdToken(true).catch(() => {});
+			const pendingStoreName = consumePendingStoreName(cred.user.uid);
+			const { storeId, storeCode } = await this.ensureOwnerStore(db, cred.user, pendingStoreName);
 			return {
 				uid: cred.user.uid,
 				email,
@@ -57389,7 +57476,7 @@ var FirebaseBackend = class {
 				storeId,
 				storeCode,
 				isSuperAdmin,
-				emailVerified: Boolean(cred.user.emailVerified)
+				emailVerified: true
 			};
 		} catch (err) {
 			throw mapFirebaseAuthError(err);
@@ -57403,7 +57490,8 @@ var FirebaseBackend = class {
 			const cred = await signInWithPopup(auth, provider);
 			localStorage.removeItem(STAFF_SESSION_KEY);
 			const email = normalizeEmail(cred.user.email || "");
-			const { storeId, storeCode } = await this.ensureOwnerStore(db, cred.user);
+			const pendingStoreName = consumePendingStoreName(cred.user.uid);
+			const { storeId, storeCode } = await this.ensureOwnerStore(db, cred.user, pendingStoreName);
 			const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
 			return {
 				uid: cred.user.uid,
@@ -57422,7 +57510,11 @@ var FirebaseBackend = class {
 	async sendVerificationEmail() {
 		const { auth } = this.ensureInit();
 		if (!auth.currentUser) throw new Error("Phiên đăng nhập chưa sẵn sàng.");
-		await sendEmailVerification(auth.currentUser);
+		try {
+			await sendEmailVerification(auth.currentUser);
+		} catch (err) {
+			throw mapFirebaseAuthError(err);
+		}
 	}
 	async refreshAuthSession() {
 		const { auth, db } = this.ensureInit();
@@ -57430,9 +57522,19 @@ var FirebaseBackend = class {
 		if (!user || user.isAnonymous || !user.email) return null;
 		await user.reload();
 		await user.getIdToken(true);
-		const { storeId, storeCode } = await this.ensureOwnerStore(db, user);
 		const email = normalizeEmail(user.email);
 		const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
+		if (!user.emailVerified) return {
+			uid: user.uid,
+			email,
+			name: user.displayName || email.split("@")[0],
+			role: isSuperAdmin ? "super_admin" : "owner",
+			storeId: "",
+			isSuperAdmin,
+			emailVerified: false
+		};
+		const pendingStoreName = consumePendingStoreName(user.uid);
+		const { storeId, storeCode } = await this.ensureOwnerStore(db, user, pendingStoreName);
 		return {
 			uid: user.uid,
 			email,
@@ -57441,7 +57543,7 @@ var FirebaseBackend = class {
 			storeId,
 			storeCode,
 			isSuperAdmin,
-			emailVerified: Boolean(user.emailVerified)
+			emailVerified: true
 		};
 	}
 	async loginStaff(params) {
@@ -58968,38 +59070,47 @@ var FirebaseBackend = class {
 		});
 	}
 	async redeemLicenseKey(storeId, keyCode, actor) {
-		const { db } = this.ensureInit();
-		const keyRef = doc(db, "license_keys", keyCode.trim().toUpperCase());
+		const { auth, db } = this.ensureInit();
+		if (!auth.currentUser || !auth.currentUser.emailVerified) throw new Error("Vui lòng xác thực Email trước khi kích hoạt License Key.");
+		const cleanCode = keyCode.trim().toUpperCase().replace(/\s+/g, "").replace(/[–—]/g, "-");
+		if (!/^[A-Z0-9_-]{8,40}$/.test(cleanCode)) throw new Error("Mã License Key không đúng định dạng (VD: DOPI-3M-XXXX-XXXX).");
+		const keyRef = doc(db, "license_keys", cleanCode);
 		const storeRef = doc(db, "stores", storeId);
-		const result = await runTransaction(db, async (tx) => {
-			const [keySnap, storeSnap] = await Promise.all([tx.get(keyRef), tx.get(storeRef)]);
-			if (!keySnap.exists()) throw new Error("Mã License Key không tồn tại.");
-			if (!storeSnap.exists()) throw new Error("Không tìm thấy cửa hàng.");
-			const key = keySnap.data();
-			const store = storeSnap.data();
-			if (key.status === "revoked") throw new Error("Mã License Key đã bị thu hồi.");
-			if (key.status !== "unused") throw new Error("Mã License Key này đã được sử dụng.");
-			const now = Date.now();
-			const newExpiry = extendLicenseExpiry(store.licenseEndsAt, key.durationDays, now);
-			const planName = `Master Business · ${MASTER_PLANS.find((p) => p.id === key.planId)?.name || key.planId}`;
-			tx.update(keyRef, {
-				status: "active",
-				activatedByUid: actor.uid,
-				activatedByEmail: actor.email,
-				activatedStoreId: storeId,
-				activatedAt: now,
-				expiresAt: newExpiry
+		let result;
+		try {
+			result = await runTransaction(db, async (tx) => {
+				const [keySnap, storeSnap] = await Promise.all([tx.get(keyRef), tx.get(storeRef)]);
+				if (!keySnap.exists()) throw new Error("Mã License Key không tồn tại. Vui lòng kiểm tra lại.");
+				if (!storeSnap.exists()) throw new Error("Không tìm thấy hồ sơ cửa hàng.");
+				const key = keySnap.data();
+				const store = storeSnap.data();
+				if (key.status === "revoked") throw new Error("Mã License Key đã bị thu hồi.");
+				if (key.status !== "unused") throw new Error("Mã License Key này đã được sử dụng.");
+				const now = Date.now();
+				const newExpiry = extendLicenseExpiry(store.licenseEndsAt, key.durationDays, now);
+				const planName = `Master Business · ${MASTER_PLANS.find((p) => p.id === key.planId)?.name || key.planId}`;
+				tx.update(keyRef, {
+					status: "active",
+					activatedByUid: auth.currentUser.uid,
+					activatedByEmail: normalizeEmail(actor.email || auth.currentUser.email || ""),
+					activatedStoreId: storeId,
+					activatedAt: now,
+					expiresAt: newExpiry
+				});
+				tx.update(storeRef, {
+					licenseEndsAt: newExpiry,
+					planLabel: planName
+				});
+				return {
+					expiresAt: newExpiry,
+					planName,
+					storeCode: store.storeCode
+				};
 			});
-			tx.update(storeRef, {
-				licenseEndsAt: newExpiry,
-				planLabel: planName
-			});
-			return {
-				expiresAt: newExpiry,
-				planName,
-				storeCode: store.storeCode
-			};
-		});
+		} catch (err) {
+			if ((err?.code || "") === "permission-denied") throw new Error("Không đủ quyền kích hoạt Key. Vui lòng đăng xuất và đăng nhập lại bằng tài khoản đã xác thực email.");
+			throw err instanceof Error ? err : /* @__PURE__ */ new Error("Không thể kích hoạt License Key. Vui lòng thử lại.");
+		}
 		if (result.storeCode) await updateDoc(doc(db, "store_codes", result.storeCode), { licenseEndsAt: result.expiresAt }).catch(() => {});
 		return {
 			expiresAt: result.expiresAt,
@@ -59031,11 +59142,11 @@ var FirebaseBackend = class {
 				onError?.(wrapped instanceof Error ? wrapped : err);
 			}
 		};
-		const u1 = onSnapshot(collection(db, "license_keys"), (s) => {
+		const u1 = onSnapshot(query(collection(db, "license_keys"), limit(500)), (s) => {
 			keys = s.docs.map((d) => d.data());
 			emit();
 		}, handleAdminErr("license_keys"));
-		const u2 = onSnapshot(collection(db, "stores"), (s) => {
+		const u2 = onSnapshot(query(collection(db, "stores"), limit(500)), (s) => {
 			stores = s.docs.map((d) => d.data());
 			emit();
 		}, handleAdminErr("stores"));
@@ -60917,7 +61028,7 @@ function AuthScreen({ onAuthenticated }) {
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 							className: "mt-1 text-xs text-slate-500 leading-relaxed",
-							children: ownerMode === "register" ? "Tặng ngay 24h dùng thử trọn bộ Master Business và cấp ID Quán riêng." : "Quản lý sơ đồ bàn, đa kênh App, công nợ, kho & lợi nhuận ròng."
+							children: ownerMode === "register" ? "Cần xác nhận qua email thật để tránh spam tài khoản ảo · Tặng 24h dùng thử Master Business." : "Quản lý sơ đồ bàn, đa kênh App, công nợ, kho & lợi nhuận ròng."
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 							className: "mt-4",
@@ -61192,6 +61303,7 @@ function AdminKeyView({ session, initialSection = "keys", onNotify, onSessionRef
 	const [quantity, setQuantity] = (0, import_react.useState)("1");
 	const [note, setNote] = (0, import_react.useState)("");
 	const [statusFilter, setStatusFilter] = (0, import_react.useState)("all");
+	const [storeSearch, setStoreSearch] = (0, import_react.useState)("");
 	const [copiedCode, setCopiedCode] = (0, import_react.useState)(null);
 	const [busy, setBusy] = (0, import_react.useState)(false);
 	const [verifyingGoogle, setVerifyingGoogle] = (0, import_react.useState)(false);
@@ -61350,6 +61462,11 @@ function AdminKeyView({ session, initialSection = "keys", onNotify, onSessionRef
 	const filteredKeys = (0, import_react.useMemo)(() => {
 		return data.keys.filter((k) => statusFilter === "all" || k.status === statusFilter);
 	}, [data.keys, statusFilter]);
+	const filteredStores = (0, import_react.useMemo)(() => {
+		const q = storeSearch.trim().toLowerCase();
+		if (!q) return data.stores;
+		return data.stores.filter((s) => s.name.toLowerCase().includes(q) || s.ownerEmail.toLowerCase().includes(q) || (s.storeCode || "").toLowerCase().includes(q) || (s.phone || "").toLowerCase().includes(q));
+	}, [data.stores, storeSearch]);
 	async function handleGenerate(e) {
 		e.preventDefault();
 		const qty = Math.max(1, Math.min(20, Number(quantity) || 1));
@@ -61446,8 +61563,10 @@ function AdminKeyView({ session, initialSection = "keys", onNotify, onSessionRef
 							className: "w-3.5 h-3.5 text-[#D97706]",
 							"aria-hidden": "true"
 						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
-							"Cấp Key & Cửa hàng (",
+							"Cấp Key (",
 							data.keys.length,
+							") & Cửa hàng (",
+							data.stores.length,
 							")"
 						] })]
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
@@ -62043,21 +62162,49 @@ function AdminKeyView({ session, initialSection = "keys", onNotify, onSessionRef
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "bg-white border border-slate-200 rounded-xl overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.04)]",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h3", {
+						className: "px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h3", {
 							className: "text-sm font-bold text-[#0F172A]",
 							children: [
-								"Danh sách Cửa hàng đã đăng ký (",
+								"Hồ sơ Cửa hàng & Người dùng đã đăng ký (",
 								data.stores.length,
 								")"
 							]
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-							className: "text-xs text-[#64748B] font-mono tabular-nums",
-							children: [stats.activeStores, " đang hoạt động"]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+							className: "text-[11px] text-[#64748B] mt-0.5 font-mono tabular-nums",
+							children: [stats.activeStores, " đang hoạt động · Chỉ hiển thị tài khoản đã xác thực Email thật"]
+						})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "relative flex-1 sm:w-56",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Search, {
+									className: "w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2",
+									"aria-hidden": "true"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+									type: "search",
+									value: storeSearch,
+									onChange: (e) => setStoreSearch(e.target.value),
+									placeholder: "Tìm tên quán, email, ID...",
+									"aria-label": "Tìm kiếm cửa hàng đã đăng ký",
+									className: "w-full h-9 pl-8 pr-3 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
+								})]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => setReloadNonce((n) => n + 1),
+								"aria-label": "Tải lại danh sách cửa hàng",
+								className: "h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, {
+									className: "w-3.5 h-3.5",
+									"aria-hidden": "true"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "hidden sm:inline",
+									children: "Đồng bộ"
+								})]
+							})]
 						})]
-					}), data.stores.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					}), filteredStores.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 						className: "p-10 text-center text-xs text-[#64748B]",
-						children: "Chưa có cửa hàng nào đăng ký trên hệ thống."
+						children: storeSearch.trim() ? "Không tìm thấy cửa hàng phù hợp với từ khóa." : "Chưa có cửa hàng nào đăng ký trên hệ thống."
 					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 						className: "hidden md:block overflow-x-auto",
 						children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("table", {
@@ -62067,7 +62214,7 @@ function AdminKeyView({ session, initialSection = "keys", onNotify, onSessionRef
 								children: [
 									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
 										className: "py-3 px-4",
-										children: "Tên cửa hàng"
+										children: "Tên cửa hàng & ID Quán"
 									}),
 									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
 										className: "py-3 px-4",
@@ -62088,15 +62235,21 @@ function AdminKeyView({ session, initialSection = "keys", onNotify, onSessionRef
 								]
 							}) }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", {
 								className: "divide-y divide-slate-100",
-								children: data.stores.map((st) => {
+								children: filteredStores.map((st) => {
 									const effectiveEnd = Math.max(st.trialEndsAt, st.licenseEndsAt || 0);
 									const isActive = effectiveEnd > Date.now();
 									return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
 										className: "hover:bg-slate-50/70",
 										children: [
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-												className: "py-3 px-4 font-bold text-[#0F172A]",
-												children: st.name
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
+												className: "py-3 px-4",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+													className: "font-bold text-[#0F172A]",
+													children: st.name
+												}), st.storeCode && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+													className: "inline-flex mt-0.5 px-1.5 py-0.5 rounded bg-slate-100 text-[10px] font-mono font-bold text-[#2563EB]",
+													children: st.storeCode
+												})]
 											}),
 											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
 												className: "py-3 px-4 text-slate-700",
@@ -62130,7 +62283,7 @@ function AdminKeyView({ session, initialSection = "keys", onNotify, onSessionRef
 						})
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 						className: "md:hidden divide-y divide-slate-100",
-						children: data.stores.map((st) => {
+						children: filteredStores.map((st) => {
 							const effectiveEnd = Math.max(st.trialEndsAt, st.licenseEndsAt || 0);
 							const isActive = effectiveEnd > Date.now();
 							return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -62146,9 +62299,15 @@ function AdminKeyView({ session, initialSection = "keys", onNotify, onSessionRef
 											children: st.planLabel || (st.licenseEndsAt ? "Master Business" : "Dùng thử 24h")
 										})]
 									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-										className: "font-mono text-[11px] text-[#64748B] truncate",
-										children: st.ownerEmail
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "flex items-center justify-between gap-2",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+											className: "font-mono text-[11px] text-[#64748B] truncate",
+											children: st.ownerEmail
+										}), st.storeCode && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "px-1.5 py-0.5 rounded bg-slate-100 text-[10px] font-mono font-bold text-[#2563EB] shrink-0",
+											children: st.storeCode
+										})]
 									}),
 									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
 										className: "font-mono text-[11px] text-[#64748B] tabular-nums",
@@ -64784,6 +64943,222 @@ function DebtsView({ snapshot, session, onNotify }) {
 				})
 			})
 		]
+	});
+}
+// src/components/EmailVerificationGate.tsx
+function EmailVerificationGate({ session, onVerified, onLogout }) {
+	const [checking, setChecking] = (0, import_react.useState)(false);
+	const [resending, setResending] = (0, import_react.useState)(false);
+	const [googleLoading, setGoogleLoading] = (0, import_react.useState)(false);
+	const [cooldown, setCooldown] = (0, import_react.useState)(0);
+	const [feedback, setFeedback] = (0, import_react.useState)(null);
+	(0, import_react.useEffect)(() => {
+		if (cooldown <= 0) return;
+		const t = window.setTimeout(() => setCooldown((c) => Math.max(0, c - 1)), 1e3);
+		return () => window.clearTimeout(t);
+	}, [cooldown]);
+	async function handleCheckVerified() {
+		setChecking(true);
+		setFeedback(null);
+		try {
+			const refreshed = await dopiBackend.refreshAuthSession();
+			if (refreshed && refreshed.emailVerified && refreshed.storeId) {
+				onVerified(refreshed);
+				return;
+			}
+			setFeedback({
+				kind: "error",
+				text: "Hệ thống chưa ghi nhận xác nhận Email. Vui lòng mở hộp thư (kiểm tra cả mục Thư rác / Spam), bấm vào liên kết xác thực rồi thử lại."
+			});
+		} catch (err) {
+			setFeedback({
+				kind: "error",
+				text: err instanceof Error ? err.message : "Không thể kiểm tra trạng thái xác thực Email."
+			});
+		} finally {
+			setChecking(false);
+		}
+	}
+	async function handleResendEmail() {
+		if (cooldown > 0) return;
+		setResending(true);
+		setFeedback(null);
+		try {
+			await dopiBackend.sendVerificationEmail();
+			setCooldown(60);
+			setFeedback({
+				kind: "success",
+				text: `Đã gửi lại liên kết xác thực tới ${session.email}. Vui lòng kiểm tra Hộp thư đến và Thư rác (Spam).`
+			});
+		} catch (err) {
+			setFeedback({
+				kind: "error",
+				text: err instanceof Error ? err.message : "Không thể gửi lại email xác thực lúc này."
+			});
+		} finally {
+			setResending(false);
+		}
+	}
+	async function handleGoogleVerify() {
+		setGoogleLoading(true);
+		setFeedback(null);
+		try {
+			const nextSession = await dopiBackend.loginWithGoogle();
+			if (nextSession.emailVerified && nextSession.storeId) onVerified(nextSession);
+		} catch (err) {
+			setFeedback({
+				kind: "error",
+				text: err instanceof Error ? err.message : "Đăng nhập Google thất bại. Vui lòng thử lại."
+			});
+		} finally {
+			setGoogleLoading(false);
+		}
+	}
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		className: "min-h-screen max-w-[100vw] overflow-x-hidden bg-dot-grid flex flex-col items-center justify-center px-4 py-8 sm:py-12",
+		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "w-full max-w-[460px] flex flex-col items-center text-center mb-5",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "w-11 h-11 rounded-xl bg-[#0F172A] text-white flex items-center justify-center shadow-[0_4px_12px_rgba(15,23,42,0.16)]",
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Coffee, {
+					className: "w-5 h-5",
+					"aria-hidden": "true"
+				})
+			}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h1", {
+				className: "mt-3 text-xl font-bold tracking-tight text-slate-900",
+				children: "DOPI POS"
+			})]
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "w-full max-w-[460px] bg-white border border-slate-200 rounded-xl p-5 sm:p-7 shadow-[0_4px_24px_rgba(15,23,42,0.06)] space-y-5",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-start gap-3",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "w-10 h-10 rounded-xl bg-blue-50 border border-blue-200 text-[#2563EB] flex items-center justify-center shrink-0",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(MailCheck, {
+							className: "w-5 h-5",
+							"aria-hidden": "true"
+						})
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "min-w-0",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+							className: "text-base sm:text-lg font-bold text-[#0F172A] tracking-tight",
+							children: "Xác nhận Email để khởi tạo quán"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "mt-1 text-xs text-[#64748B] leading-relaxed",
+							children: "Để chống spam tài khoản ảo, DOPI POS yêu cầu xác thực địa chỉ email trước khi kích hoạt cửa hàng và gói dùng thử 24h."
+						})]
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "text-[11px] font-semibold uppercase tracking-wider text-slate-500",
+						children: "Liên kết xác thực đã gửi đến"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "text-sm font-mono font-bold text-[#0F172A] break-all",
+						children: session.email
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("ol", {
+					className: "space-y-2 text-xs text-slate-600 leading-relaxed",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", {
+							className: "flex items-start gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "w-5 h-5 rounded-full bg-[#0F172A] text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5",
+								children: "1"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+								"Mở hộp thư ",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+									className: "text-[#0F172A]",
+									children: session.email
+								}),
+								" (kiểm tra thêm mục",
+								" ",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+									className: "text-[#0F172A]",
+									children: "Thư rác / Spam"
+								}),
+								" nếu chưa thấy)."
+							] })]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", {
+							className: "flex items-start gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "w-5 h-5 rounded-full bg-[#0F172A] text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5",
+								children: "2"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Bấm vào đường liên kết xác thực tài khoản trong email gửi từ hệ thống Firebase." })]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", {
+							className: "flex items-start gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "w-5 h-5 rounded-full bg-[#0F172A] text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5",
+								children: "3"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Quay lại màn hình này và bấm nút xác nhận bên dưới để vào quản trị quán ngay." })]
+						})
+					]
+				}),
+				feedback && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					role: "alert",
+					className: `p-3 rounded-lg text-xs leading-relaxed border ${feedback.kind === "success" ? "bg-[#ECFDF5] border-emerald-200 text-[#059669]" : feedback.kind === "error" ? "bg-[#FFF1F2] border-rose-200 text-[#E11D48]" : "bg-blue-50 border-blue-200 text-[#2563EB]"}`,
+					children: feedback.text
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "space-y-2.5",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							disabled: checking,
+							onClick: handleCheckVerified,
+							className: "w-full h-11 px-4 rounded-lg bg-[#0F172A] hover:bg-slate-800 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, {
+								className: `w-4 h-4 ${checking ? "animate-spin" : ""}`,
+								"aria-hidden": "true"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: checking ? "Đang kiểm tra xác thực..." : "Tôi đã xác nhận Email — Vào quán ngay" })]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							disabled: resending || cooldown > 0,
+							onClick: handleResendEmail,
+							className: "w-full h-10 px-4 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-60 text-[#0F172A] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors tabular-nums",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Send, {
+								className: "w-3.5 h-3.5 text-[#2563EB]",
+								"aria-hidden": "true"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: resending ? "Đang gửi email..." : cooldown > 0 ? `Gửi lại email sau ${cooldown}s` : "Gửi lại email xác thực" })]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							disabled: googleLoading,
+							onClick: handleGoogleVerify,
+							className: "w-full h-10 px-4 rounded-lg border border-emerald-200 bg-[#ECFDF5]/60 hover:bg-[#ECFDF5] disabled:opacity-60 text-[#059669] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ShieldCheck, {
+								className: "w-4 h-4",
+								"aria-hidden": "true"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: googleLoading ? "Đang kết nối Google..." : "Hoặc đăng nhập & xác thực 1 chạm với Google" })]
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+						className: "inline-flex items-center gap-1.5 text-[#64748B]",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, {
+							className: "w-3.5 h-3.5 text-[#059669]",
+							"aria-hidden": "true"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Bảo vệ chống spam tài khoản ảo" })]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: onLogout,
+						className: "inline-flex items-center gap-1 font-semibold text-slate-600 hover:text-[#E11D48] transition-colors whitespace-nowrap",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(LogOut, {
+							className: "w-3.5 h-3.5",
+							"aria-hidden": "true"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Đổi email khác" })]
+					})]
+				})
+			]
+		})]
 	});
 }
 // src/components/InventoryView.tsx
@@ -76052,9 +76427,9 @@ function UpgradeModal({ open, locked, storeId, actor, onClose, onSuccess }) {
 	async function handleActivate(e) {
 		e.preventDefault();
 		setError(null);
-		const cleaned = keyCode.trim().toUpperCase();
+		const cleaned = keyCode.trim().toUpperCase().replace(/\s+/g, "").replace(/[–—]/g, "-");
 		if (!cleaned) {
-			setError("Vui lòng nhập mã License Key hợp lệ (VD: DOPI-1M-XXXX-XXXX).");
+			setError("Vui lòng nhập mã License Key hợp lệ (VD: DOPI-3M-XXXX-XXXX).");
 			return;
 		}
 		setLoading(true);
@@ -76746,7 +77121,7 @@ function AppInner() {
 		window.location.hash = `#${tab}`;
 	}, [allowedTabs]);
 	(0, import_react.useEffect)(() => {
-		if (!session) {
+		if (!session || !session.storeId) {
 			setSnapshot(null);
 			firstSnapshotRef.current = true;
 			seenItemIdsRef.current = /* @__PURE__ */ new Set();
@@ -76901,8 +77276,20 @@ function AppInner() {
 	});
 	if (!session) return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(AuthScreen, { onAuthenticated: (s) => {
 		setSession(s);
-		pushToast("success", `Chào mừng ${s.name}`, "Đã kết nối phiên làm việc thời gian thực.");
+		if (dopiBackend.mode === "firebase" && (s.role === "owner" || s.role === "super_admin") && !s.emailVerified) pushToast("info", "Vui lòng xác nhận Email", `Liên kết xác thực đã được gửi đến ${s.email}. Xác nhận email để khởi tạo quán.`);
+		else pushToast("success", `Chào mừng ${s.name}`, "Đã kết nối phiên làm việc thời gian thực.");
 	} }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ToastContainer, {
+		toasts,
+		onDismiss: dismissToast
+	})] });
+	if (dopiBackend.mode === "firebase" && (session.role === "owner" || session.role === "super_admin") && (!session.emailVerified || !session.storeId)) return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(EmailVerificationGate, {
+		session,
+		onVerified: (verifiedSession) => {
+			setSession(verifiedSession);
+			pushToast("success", "Xác thực Email thành công!", `Chào mừng ${verifiedSession.name} đến với DOPI POS.`);
+		},
+		onLogout: handleLogout
+	}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ToastContainer, {
 		toasts,
 		onDismiss: dismissToast
 	})] });

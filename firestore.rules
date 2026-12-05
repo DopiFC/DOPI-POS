@@ -24,10 +24,14 @@ service cloud.firestore {
       return resource.data;
     }
 
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
     function isSuperAdmin() {
-      return isSignedIn()
-        && request.auth.token.email == 'nhgb2605@gmail.com'
-        && request.auth.token.email_verified == true;
+      return isVerifiedUser()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'nhgb2605@gmail.com';
     }
 
     function storeExists(storeId) {
@@ -159,15 +163,15 @@ service cloud.firestore {
       allow delete: if isValidId(announcementId) && isSuperAdmin();
     }
 
-    // 3. Super Admin License Keys (Strict Admin + Atomic Owner Redemption)
+    // 3. Super Admin License Keys (Strict Admin + Atomic Verified Owner Redemption)
     match /license_keys/{keyCode} {
-      allow get: if isValidId(keyCode) && isSignedIn();
+      allow get: if isValidId(keyCode) && isVerifiedUser();
       allow list: if isSuperAdmin();
       allow create: if isValidId(keyCode) && isSuperAdmin() && isValidLicenseKey(incoming());
       allow delete: if isValidId(keyCode) && isSuperAdmin();
       allow update: if isValidId(keyCode) && isValidLicenseKey(incoming()) && (
         isSuperAdmin() || (
-          isSignedIn()
+          isVerifiedUser()
           && existing().status == 'unused'
           && incoming().status == 'active'
           && incoming().code == existing().code
@@ -188,11 +192,11 @@ service cloud.firestore {
       allow get: if isValidId(storeCode);
       allow list: if false;
       allow create: if isValidId(storeCode)
-        && isSignedIn()
+        && isVerifiedUser()
         && isValidStoreCodeIndex(incoming())
         && (isSuperAdmin() || incoming().ownerUid == request.auth.uid);
       allow update: if isValidId(storeCode)
-        && isSignedIn()
+        && isVerifiedUser()
         && isValidStoreCodeIndex(incoming())
         && (isSuperAdmin() || existing().ownerUid == request.auth.uid)
         && incoming().storeId == existing().storeId
@@ -220,7 +224,7 @@ service cloud.firestore {
       allow get: if isValidId(storeId);
       allow list: if isSuperAdmin() || (isSignedIn() && existing().ownerUid == request.auth.uid);
       allow create: if isValidId(storeId)
-        && isSignedIn()
+        && isVerifiedUser()
         && isValidStore(incoming())
         && incoming().ownerUid == request.auth.uid;
       allow update: if isValidId(storeId)

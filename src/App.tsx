@@ -27,6 +27,7 @@ import { AdminKeyView } from './components/AdminKeyView';
 import { CashShiftView } from './components/CashShiftView';
 import { CustomersView } from './components/CustomersView';
 import { DebtsView } from './components/DebtsView';
+import { EmailVerificationGate } from './components/EmailVerificationGate';
 import { InventoryView } from './components/InventoryView';
 import { MenuManageView } from './components/MenuManageView';
 import { NotificationBell } from './components/NotificationBell';
@@ -410,7 +411,7 @@ function AppInner() {
 
   // Realtime Store Subscription + Reconciled Order Notification Center (prunes completed orders automatically)
   useEffect(() => {
-    if (!session) {
+    if (!session || !session.storeId) {
       setSnapshot(null);
       firstSnapshotRef.current = true;
       seenItemIdsRef.current = new Set();
@@ -623,8 +624,37 @@ function AppInner() {
         <AuthScreen
           onAuthenticated={(s) => {
             setSession(s);
-            pushToast('success', `Chào mừng ${s.name}`, 'Đã kết nối phiên làm việc thời gian thực.');
+            if (dopiBackend.mode === 'firebase' && (s.role === 'owner' || s.role === 'super_admin') && !s.emailVerified) {
+              pushToast(
+                'info',
+                'Vui lòng xác nhận Email',
+                `Liên kết xác thực đã được gửi đến ${s.email}. Xác nhận email để khởi tạo quán.`
+              );
+            } else {
+              pushToast('success', `Chào mừng ${s.name}`, 'Đã kết nối phiên làm việc thời gian thực.');
+            }
           }}
+        />
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  const requiresEmailVerification =
+    dopiBackend.mode === 'firebase' &&
+    (session.role === 'owner' || session.role === 'super_admin') &&
+    (!session.emailVerified || !session.storeId);
+
+  if (requiresEmailVerification) {
+    return (
+      <>
+        <EmailVerificationGate
+          session={session}
+          onVerified={(verifiedSession) => {
+            setSession(verifiedSession);
+            pushToast('success', 'Xác thực Email thành công!', `Chào mừng ${verifiedSession.name} đến với DOPI POS.`);
+          }}
+          onLogout={handleLogout}
         />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>

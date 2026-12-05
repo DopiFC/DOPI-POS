@@ -140,19 +140,52 @@ function normalizeStaffRole(raw?: string): StaffRole {
   return raw === 'cashier' ? 'cashier' : 'order';
 }
 
+const PENDING_STORE_NAME_PREFIX = 'dopi_pos_pending_store_name_';
+
+function savePendingStoreName(uid: string, storeName: string): void {
+  try {
+    const clean = storeName.trim();
+    if (clean) {
+      localStorage.setItem(`${PENDING_STORE_NAME_PREFIX}${uid}`, clean);
+    }
+  } catch {
+    // Ignore storage quota issues
+  }
+}
+
+function consumePendingStoreName(uid: string): string | undefined {
+  try {
+    const key = `${PENDING_STORE_NAME_PREFIX}${uid}`;
+    const val = localStorage.getItem(key)?.trim();
+    if (val) {
+      localStorage.removeItem(key);
+      return val;
+    }
+  } catch {
+    // Ignore storage issues
+  }
+  return undefined;
+}
+
 function mapFirebaseAuthError(err: unknown): Error {
   const code = (err as { code?: string })?.code || '';
   if (code === 'auth/operation-not-allowed' || code === 'auth/configuration-not-found') {
-    return new Error('Phương thức Email/Mật khẩu chưa được bật. Vui lòng sử dụng nút "Đăng nhập nhanh với Google".');
+    return new Error('Phương thức Email/Mật khẩu chưa được bật. Vui lòng sử dụng nút "Tiếp tục với Google".');
   }
   if (code === 'auth/email-already-in-use') {
     return new Error('Email này đã được đăng ký. Vui lòng chuyển sang Đăng nhập.');
+  }
+  if (code === 'auth/invalid-email') {
+    return new Error('Địa chỉ email không đúng định dạng. Vui lòng kiểm tra lại.');
   }
   if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
     return new Error('Email hoặc mật khẩu không chính xác.');
   }
   if (code === 'auth/weak-password') {
     return new Error('Mật khẩu phải có ít nhất 6 ký tự.');
+  }
+  if (code === 'auth/too-many-requests') {
+    return new Error('Bạn đã gửi yêu cầu quá nhiều lần. Vui lòng đợi vài phút rồi thử lại.');
   }
   if (code === 'auth/popup-closed-by-user') {
     return new Error('Bạn đã đóng cửa sổ đăng nhập Google.');
@@ -395,9 +428,26 @@ class FirebaseBackend implements DopiBackend {
 
     if (!user || user.isAnonymous || !user.email) return null;
 
-    const { storeId, storeCode } = await this.ensureOwnerStore(db, user);
+    await user.reload().catch(() => {});
     const email = normalizeEmail(user.email);
     const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
+
+    // Chặn tạo hồ sơ cửa hàng nếu tài khoản Email/Mật khẩu chưa xác thực email thật
+    if (!user.emailVerified) {
+      return {
+        uid: user.uid,
+        email,
+        name: user.displayName || email.split('@')[0],
+        role: isSuperAdmin ? 'super_admin' : 'owner',
+        storeId: '',
+        isSuperAdmin,
+        emailVerified: false,
+      };
+    }
+
+    await user.getIdToken(true).catch(() => {});
+    const pendingStoreName = consumePendingStoreName(user.uid);
+    const { storeId, storeCode } = await this.ensureOwnerStore(db, user, pendingStoreName);
 
     return {
       uid: user.uid,
@@ -407,12 +457,12 @@ class FirebaseBackend implements DopiBackend {
       storeId,
       storeCode,
       isSuperAdmin,
-      emailVerified: Boolean(user.emailVerified),
+      emailVerified: true,
     };
   }
 
   async registerOwner(params: { email: string; password: string; storeName: string; ownerName: string }): Promise<AuthSession> {
-    const { auth, db } = this.ensureInit();
+    const { auth } = this.ensureInit();
     const email = normalizeEmail(params.email);
     try {
       const cred = await createUserWithEmailAndPassword(auth, email, params.password);
@@ -420,16 +470,18 @@ class FirebaseBackend implements DopiBackend {
         await updateProfile(cred.user, { displayName: params.ownerName.trim() });
       }
       localStorage.removeItem(STAFF_SESSION_KEY);
-      const { storeId, storeCode } = await this.ensureOwnerStore(db, cred.user, params.storeName);
-      const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
+      savePendingStoreName(cred.user.uid, params.storeName);
 
+      // Bắt buộc gửi email xác thực ngay khi đăng ký — chưa tạo store trên Firestore cho tới khi xác nhận email thật
+      await sendEmailVerification(cred.user).catch(() => {});
+
+      const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
       return {
         uid: cred.user.uid,
         email,
         name: params.ownerName.trim() || email.split('@')[0],
         role: isSuperAdmin ? 'super_admin' : 'owner',
-        storeId,
-        storeCode,
+        storeId: '',
         isSuperAdmin,
         emailVerified: Boolean(cred.user.emailVerified),
       };
@@ -444,8 +496,24 @@ class FirebaseBackend implements DopiBackend {
     try {
       const cred = await signInWithEmailAndPassword(auth, email, params.password);
       localStorage.removeItem(STAFF_SESSION_KEY);
-      const { storeId, storeCode } = await this.ensureOwnerStore(db, cred.user);
+      await cred.user.reload().catch(() => {});
+
       const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
+      if (!cred.user.emailVerified) {
+        return {
+          uid: cred.user.uid,
+          email,
+          name: cred.user.displayName || email.split('@')[0],
+          role: isSuperAdmin ? 'super_admin' : 'owner',
+          storeId: '',
+          isSuperAdmin,
+          emailVerified: false,
+        };
+      }
+
+      await cred.user.getIdToken(true).catch(() => {});
+      const pendingStoreName = consumePendingStoreName(cred.user.uid);
+      const { storeId, storeCode } = await this.ensureOwnerStore(db, cred.user, pendingStoreName);
 
       return {
         uid: cred.user.uid,
@@ -455,7 +523,7 @@ class FirebaseBackend implements DopiBackend {
         storeId,
         storeCode,
         isSuperAdmin,
-        emailVerified: Boolean(cred.user.emailVerified),
+        emailVerified: true,
       };
     } catch (err) {
       throw mapFirebaseAuthError(err);
@@ -470,7 +538,8 @@ class FirebaseBackend implements DopiBackend {
       const cred = await signInWithPopup(auth, provider);
       localStorage.removeItem(STAFF_SESSION_KEY);
       const email = normalizeEmail(cred.user.email || '');
-      const { storeId, storeCode } = await this.ensureOwnerStore(db, cred.user);
+      const pendingStoreName = consumePendingStoreName(cred.user.uid);
+      const { storeId, storeCode } = await this.ensureOwnerStore(db, cred.user, pendingStoreName);
       const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
 
       return {
@@ -493,7 +562,11 @@ class FirebaseBackend implements DopiBackend {
     if (!auth.currentUser) {
       throw new Error('Phiên đăng nhập chưa sẵn sàng.');
     }
-    await sendEmailVerification(auth.currentUser);
+    try {
+      await sendEmailVerification(auth.currentUser);
+    } catch (err) {
+      throw mapFirebaseAuthError(err);
+    }
   }
 
   async refreshAuthSession(): Promise<AuthSession | null> {
@@ -502,9 +575,24 @@ class FirebaseBackend implements DopiBackend {
     if (!user || user.isAnonymous || !user.email) return null;
     await user.reload();
     await user.getIdToken(true);
-    const { storeId, storeCode } = await this.ensureOwnerStore(db, user);
+
     const email = normalizeEmail(user.email);
     const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
+
+    if (!user.emailVerified) {
+      return {
+        uid: user.uid,
+        email,
+        name: user.displayName || email.split('@')[0],
+        role: isSuperAdmin ? 'super_admin' : 'owner',
+        storeId: '',
+        isSuperAdmin,
+        emailVerified: false,
+      };
+    }
+
+    const pendingStoreName = consumePendingStoreName(user.uid);
+    const { storeId, storeCode } = await this.ensureOwnerStore(db, user, pendingStoreName);
     return {
       uid: user.uid,
       email,
@@ -513,7 +601,7 @@ class FirebaseBackend implements DopiBackend {
       storeId,
       storeCode,
       isSuperAdmin,
-      emailVerified: Boolean(user.emailVerified),
+      emailVerified: true,
     };
   }
 
@@ -2419,43 +2507,59 @@ class FirebaseBackend implements DopiBackend {
     keyCode: string,
     actor: AuthSession
   ): Promise<{ expiresAt: number; planName: string }> {
-    const { db } = this.ensureInit();
-    const cleanCode = keyCode.trim().toUpperCase();
+    const { auth, db } = this.ensureInit();
+    if (!auth.currentUser || !auth.currentUser.emailVerified) {
+      throw new Error('Vui lòng xác thực Email trước khi kích hoạt License Key.');
+    }
+    const cleanCode = keyCode.trim().toUpperCase().replace(/\s+/g, '').replace(/[–—]/g, '-');
+    if (!/^[A-Z0-9_-]{8,40}$/.test(cleanCode)) {
+      throw new Error('Mã License Key không đúng định dạng (VD: DOPI-3M-XXXX-XXXX).');
+    }
+
     const keyRef = doc(db, 'license_keys', cleanCode);
     const storeRef = doc(db, 'stores', storeId);
 
-    const result = await runTransaction(db, async (tx) => {
-      const [keySnap, storeSnap] = await Promise.all([tx.get(keyRef), tx.get(storeRef)]);
-      if (!keySnap.exists()) throw new Error('Mã License Key không tồn tại.');
-      if (!storeSnap.exists()) throw new Error('Không tìm thấy cửa hàng.');
+    let result: { expiresAt: number; planName: string; storeCode?: string };
+    try {
+      result = await runTransaction(db, async (tx) => {
+        const [keySnap, storeSnap] = await Promise.all([tx.get(keyRef), tx.get(storeRef)]);
+        if (!keySnap.exists()) throw new Error('Mã License Key không tồn tại. Vui lòng kiểm tra lại.');
+        if (!storeSnap.exists()) throw new Error('Không tìm thấy hồ sơ cửa hàng.');
 
-      const key = keySnap.data() as LicenseKey;
-      const store = storeSnap.data() as StoreProfile;
+        const key = keySnap.data() as LicenseKey;
+        const store = storeSnap.data() as StoreProfile;
 
-      if (key.status === 'revoked') throw new Error('Mã License Key đã bị thu hồi.');
-      if (key.status !== 'unused') throw new Error('Mã License Key này đã được sử dụng.');
+        if (key.status === 'revoked') throw new Error('Mã License Key đã bị thu hồi.');
+        if (key.status !== 'unused') throw new Error('Mã License Key này đã được sử dụng.');
 
-      const now = Date.now();
-      const newExpiry = extendLicenseExpiry(store.licenseEndsAt, key.durationDays, now);
-      const plan = MASTER_PLANS.find((p) => p.id === key.planId);
-      const planName = `Master Business · ${plan?.name || key.planId}`;
+        const now = Date.now();
+        const newExpiry = extendLicenseExpiry(store.licenseEndsAt, key.durationDays, now);
+        const plan = MASTER_PLANS.find((p) => p.id === key.planId);
+        const planName = `Master Business · ${plan?.name || key.planId}`;
 
-      tx.update(keyRef, {
-        status: 'active',
-        activatedByUid: actor.uid,
-        activatedByEmail: actor.email,
-        activatedStoreId: storeId,
-        activatedAt: now,
-        expiresAt: newExpiry,
+        tx.update(keyRef, {
+          status: 'active',
+          activatedByUid: auth.currentUser!.uid,
+          activatedByEmail: normalizeEmail(actor.email || auth.currentUser!.email || ''),
+          activatedStoreId: storeId,
+          activatedAt: now,
+          expiresAt: newExpiry,
+        });
+
+        tx.update(storeRef, {
+          licenseEndsAt: newExpiry,
+          planLabel: planName,
+        });
+
+        return { expiresAt: newExpiry, planName, storeCode: store.storeCode };
       });
-
-      tx.update(storeRef, {
-        licenseEndsAt: newExpiry,
-        planLabel: planName,
-      });
-
-      return { expiresAt: newExpiry, planName, storeCode: store.storeCode };
-    });
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'permission-denied') {
+        throw new Error('Không đủ quyền kích hoạt Key. Vui lòng đăng xuất và đăng nhập lại bằng tài khoản đã xác thực email.');
+      }
+      throw err instanceof Error ? err : new Error('Không thể kích hoạt License Key. Vui lòng thử lại.');
+    }
 
     if (result.storeCode) {
       await updateDoc(doc(db, 'store_codes', result.storeCode), {
@@ -2492,7 +2596,7 @@ class FirebaseBackend implements DopiBackend {
     };
 
     const u1 = onSnapshot(
-      collection(db, 'license_keys'),
+      query(collection(db, 'license_keys'), limit(500)),
       (s) => {
         keys = s.docs.map((d) => d.data() as LicenseKey);
         emit();
@@ -2500,7 +2604,7 @@ class FirebaseBackend implements DopiBackend {
       handleAdminErr('license_keys')
     );
     const u2 = onSnapshot(
-      collection(db, 'stores'),
+      query(collection(db, 'stores'), limit(500)),
       (s) => {
         stores = s.docs.map((d) => d.data() as StoreProfile);
         emit();

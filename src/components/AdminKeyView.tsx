@@ -12,6 +12,7 @@ import {
   Pin,
   Plus,
   RefreshCw,
+  Search,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -57,6 +58,7 @@ export function AdminKeyView({
   const [quantity, setQuantity] = useState('1');
   const [note, setNote] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | LicenseKeyStatus>('all');
+  const [storeSearch, setStoreSearch] = useState('');
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [verifyingGoogle, setVerifyingGoogle] = useState(false);
@@ -249,6 +251,18 @@ export function AdminKeyView({
     return data.keys.filter((k) => statusFilter === 'all' || k.status === statusFilter);
   }, [data.keys, statusFilter]);
 
+  const filteredStores = useMemo(() => {
+    const q = storeSearch.trim().toLowerCase();
+    if (!q) return data.stores;
+    return data.stores.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.ownerEmail.toLowerCase().includes(q) ||
+        (s.storeCode || '').toLowerCase().includes(q) ||
+        (s.phone || '').toLowerCase().includes(q)
+    );
+  }, [data.stores, storeSearch]);
+
   async function handleGenerate(e: FormEvent) {
     e.preventDefault();
     const qty = Math.max(1, Math.min(20, Number(quantity) || 1));
@@ -343,7 +357,7 @@ export function AdminKeyView({
             }`}
           >
             <KeyRound className="w-3.5 h-3.5 text-[#D97706]" aria-hidden="true" />
-            <span>Cấp Key &amp; Cửa hàng ({data.keys.length})</span>
+            <span>Cấp Key ({data.keys.length}) &amp; Cửa hàng ({data.stores.length})</span>
           </button>
           <button
             type="button"
@@ -826,22 +840,52 @@ export function AdminKeyView({
 
       {/* Registered Stores Table + Mobile Cards */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
-          <h3 className="text-sm font-bold text-[#0F172A]">Danh sách Cửa hàng đã đăng ký ({data.stores.length})</h3>
-          <span className="text-xs text-[#64748B] font-mono tabular-nums">
-            {stats.activeStores} đang hoạt động
-          </span>
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-bold text-[#0F172A]">
+              Hồ sơ Cửa hàng &amp; Người dùng đã đăng ký ({data.stores.length})
+            </h3>
+            <p className="text-[11px] text-[#64748B] mt-0.5 font-mono tabular-nums">
+              {stats.activeStores} đang hoạt động · Chỉ hiển thị tài khoản đã xác thực Email thật
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1 sm:w-56">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+              <input
+                type="search"
+                value={storeSearch}
+                onChange={(e) => setStoreSearch(e.target.value)}
+                placeholder="Tìm tên quán, email, ID..."
+                aria-label="Tìm kiếm cửa hàng đã đăng ký"
+                className="w-full h-9 pl-8 pr-3 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setReloadNonce((n) => n + 1)}
+              aria-label="Tải lại danh sách cửa hàng"
+              className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Đồng bộ</span>
+            </button>
+          </div>
         </div>
 
-        {data.stores.length === 0 ? (
-          <p className="p-10 text-center text-xs text-[#64748B]">Chưa có cửa hàng nào đăng ký trên hệ thống.</p>
+        {filteredStores.length === 0 ? (
+          <p className="p-10 text-center text-xs text-[#64748B]">
+            {storeSearch.trim()
+              ? 'Không tìm thấy cửa hàng phù hợp với từ khóa.'
+              : 'Chưa có cửa hàng nào đăng ký trên hệ thống.'}
+          </p>
         ) : (
           <>
             <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-[#64748B] font-semibold">
-                    <th className="py-3 px-4">Tên cửa hàng</th>
+                    <th className="py-3 px-4">Tên cửa hàng &amp; ID Quán</th>
                     <th className="py-3 px-4">Chủ quán / Email</th>
                     <th className="py-3 px-4">Gói hiện tại</th>
                     <th className="py-3 px-4">Hạn sử dụng</th>
@@ -849,12 +893,19 @@ export function AdminKeyView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {data.stores.map((st) => {
+                  {filteredStores.map((st) => {
                     const effectiveEnd = Math.max(st.trialEndsAt, st.licenseEndsAt || 0);
                     const isActive = effectiveEnd > Date.now();
                     return (
                       <tr key={st.id} className="hover:bg-slate-50/70">
-                        <td className="py-3 px-4 font-bold text-[#0F172A]">{st.name}</td>
+                        <td className="py-3 px-4">
+                          <p className="font-bold text-[#0F172A]">{st.name}</p>
+                          {st.storeCode && (
+                            <span className="inline-flex mt-0.5 px-1.5 py-0.5 rounded bg-slate-100 text-[10px] font-mono font-bold text-[#2563EB]">
+                              {st.storeCode}
+                            </span>
+                          )}
+                        </td>
                         <td className="py-3 px-4 text-slate-700">
                           <p className="font-mono text-[#0F172A]">{st.ownerEmail}</p>
                           {st.phone && <p className="text-[11px] text-[#64748B] font-mono">{st.phone}</p>}
@@ -882,7 +933,7 @@ export function AdminKeyView({
             </div>
 
             <div className="md:hidden divide-y divide-slate-100">
-              {data.stores.map((st) => {
+              {filteredStores.map((st) => {
                 const effectiveEnd = Math.max(st.trialEndsAt, st.licenseEndsAt || 0);
                 const isActive = effectiveEnd > Date.now();
                 return (
@@ -897,7 +948,14 @@ export function AdminKeyView({
                         {st.planLabel || (st.licenseEndsAt ? 'Master Business' : 'Dùng thử 24h')}
                       </span>
                     </div>
-                    <p className="font-mono text-[11px] text-[#64748B] truncate">{st.ownerEmail}</p>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-mono text-[11px] text-[#64748B] truncate">{st.ownerEmail}</p>
+                      {st.storeCode && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[10px] font-mono font-bold text-[#2563EB] shrink-0">
+                          {st.storeCode}
+                        </span>
+                      )}
+                    </div>
                     <p className="font-mono text-[11px] text-[#64748B] tabular-nums">
                       Hạn dùng: {formatDateTime(effectiveEnd)}
                     </p>

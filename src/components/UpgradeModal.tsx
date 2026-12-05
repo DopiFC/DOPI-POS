@@ -25,9 +25,9 @@ export function UpgradeModal({ open, locked, storeId, actor, onClose, onSuccess 
   async function handleActivate(e: FormEvent) {
     e.preventDefault();
     setError(null);
-    const cleaned = keyCode.trim().toUpperCase();
+    const cleaned = keyCode.trim().toUpperCase().replace(/\s+/g, '').replace(/[–—]/g, '-');
     if (!cleaned) {
-      setError('Vui lòng nhập mã License Key hợp lệ (VD: DOPI-1M-XXXX-XXXX).');
+      setError('Vui lòng nhập mã License Key hợp lệ (VD: DOPI-3M-XXXX-XXXX).');
       return;
     }
     setLoading(true);
