@@ -1,14 +1,88 @@
-import firebaseAppletConfig from '../../firebase-applet-config.json';
 import type { ChannelCommissionConfig, LoyaltyConfig, SalesChannel } from '../types/pos';
 
-export const firebaseConfig = firebaseAppletConfig;
+export interface FirebaseWebConfig {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  storageBucket: string;
+  messagingSenderId: string;
+  appId: string;
+  firestoreDatabaseId: string;
+  measurementId?: string;
+}
 
-export function isFirebaseConfigured(): boolean {
-  return Boolean(
-    firebaseConfig?.apiKey &&
-      firebaseConfig?.projectId &&
-      firebaseConfig?.firestoreDatabaseId
-  );
+type EnvRecord = Record<string, string | boolean | undefined>;
+
+function cleanEnvStr(val: unknown): string {
+  return typeof val === 'string' ? val.trim() : '';
+}
+
+function parseJsonSecret(raw: unknown): Partial<FirebaseWebConfig> {
+  const str = cleanEnvStr(raw);
+  if (!str) return {};
+  try {
+    const parsed = JSON.parse(str);
+    return parsed && typeof parsed === 'object' ? (parsed as Partial<FirebaseWebConfig>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function resolveFirebaseConfig(
+  env: EnvRecord = {},
+  localFallback: Partial<FirebaseWebConfig> = {}
+): FirebaseWebConfig {
+  const jsonSecret = parseJsonSecret(env.VITE_FIREBASE_CONFIG_JSON);
+  return {
+    apiKey: cleanEnvStr(env.VITE_FIREBASE_API_KEY) || cleanEnvStr(jsonSecret.apiKey) || cleanEnvStr(localFallback.apiKey),
+    authDomain:
+      cleanEnvStr(env.VITE_FIREBASE_AUTH_DOMAIN) ||
+      cleanEnvStr(jsonSecret.authDomain) ||
+      cleanEnvStr(localFallback.authDomain),
+    projectId:
+      cleanEnvStr(env.VITE_FIREBASE_PROJECT_ID) ||
+      cleanEnvStr(jsonSecret.projectId) ||
+      cleanEnvStr(localFallback.projectId),
+    storageBucket:
+      cleanEnvStr(env.VITE_FIREBASE_STORAGE_BUCKET) ||
+      cleanEnvStr(jsonSecret.storageBucket) ||
+      cleanEnvStr(localFallback.storageBucket),
+    messagingSenderId:
+      cleanEnvStr(env.VITE_FIREBASE_MESSAGING_SENDER_ID) ||
+      cleanEnvStr(jsonSecret.messagingSenderId) ||
+      cleanEnvStr(localFallback.messagingSenderId),
+    appId: cleanEnvStr(env.VITE_FIREBASE_APP_ID) || cleanEnvStr(jsonSecret.appId) || cleanEnvStr(localFallback.appId),
+    firestoreDatabaseId:
+      cleanEnvStr(env.VITE_FIREBASE_DATABASE_ID) ||
+      cleanEnvStr(jsonSecret.firestoreDatabaseId) ||
+      cleanEnvStr(localFallback.firestoreDatabaseId),
+    measurementId:
+      cleanEnvStr(env.VITE_FIREBASE_MEASUREMENT_ID) ||
+      cleanEnvStr(jsonSecret.measurementId) ||
+      cleanEnvStr(localFallback.measurementId) ||
+      undefined,
+  };
+}
+
+// Optional build-time inclusion: loads local firebase-applet-config.json in AI Studio,
+// and gracefully resolves to {} on GitHub Actions where that file is gitignored.
+const localConfigModules =
+  typeof import.meta !== 'undefined' && typeof import.meta.glob === 'function'
+    ? import.meta.glob<{ default: Partial<FirebaseWebConfig> }>('/firebase-applet-config.json', { eager: true })
+    : {};
+
+const localAppletConfig: Partial<FirebaseWebConfig> =
+  Object.values(localConfigModules)[0]?.default ?? {};
+
+const runtimeEnv: EnvRecord =
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? (import.meta.env as unknown as EnvRecord)
+    : {};
+
+export const firebaseConfig: FirebaseWebConfig = resolveFirebaseConfig(runtimeEnv, localAppletConfig);
+
+export function isFirebaseConfigured(cfg: Partial<FirebaseWebConfig> = firebaseConfig): boolean {
+  return Boolean(cfg?.apiKey && cfg?.projectId && cfg?.firestoreDatabaseId);
 }
 
 export const SUPER_ADMIN_EMAIL = 'nhgb2605@gmail.com';

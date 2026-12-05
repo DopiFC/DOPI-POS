@@ -33,7 +33,12 @@ import {
   resolveMenuItemPriceForChannel,
   suggestPartnerChannelPrice,
 } from './posMath';
-import { DOPI_INCOME_APP_URL, MASTER_PLANS } from '../config/firebaseConfig';
+import {
+  DOPI_INCOME_APP_URL,
+  isFirebaseConfigured,
+  MASTER_PLANS,
+  resolveFirebaseConfig,
+} from '../config/firebaseConfig';
 import { matchRecipeSuggestion } from '../data/recipeSuggestions';
 
 test('computeItemUnitPrice adds size surcharge and toppings for drinks only', () => {
@@ -533,5 +538,44 @@ test('MASTER_PLANS pricing follows 3M = 199,000 VND with strictly decreasing mon
       `Plan ${MASTER_PLANS[i].id} monthly rate must be cheaper than ${MASTER_PLANS[i - 1].id}`
     );
   }
+});
+
+test('resolveFirebaseConfig prioritizes VITE env vars and VITE_FIREBASE_CONFIG_JSON over local fallback', () => {
+  const empty = resolveFirebaseConfig({}, {});
+  assert.equal(isFirebaseConfigured(empty), false);
+
+  const fromJsonSecret = resolveFirebaseConfig(
+    {
+      VITE_FIREBASE_CONFIG_JSON: JSON.stringify({
+        apiKey: 'secret-key',
+        projectId: 'demo-proj',
+        firestoreDatabaseId: 'db-1',
+        authDomain: 'demo-proj.firebaseapp.com',
+      }),
+    },
+    {}
+  );
+  assert.equal(isFirebaseConfigured(fromJsonSecret), true);
+  assert.equal(fromJsonSecret.apiKey, 'secret-key');
+  assert.equal(fromJsonSecret.firestoreDatabaseId, 'db-1');
+
+  const fromIndividual = resolveFirebaseConfig(
+    {
+      VITE_FIREBASE_API_KEY: 'env-key',
+      VITE_FIREBASE_PROJECT_ID: 'env-proj',
+      VITE_FIREBASE_DATABASE_ID: 'env-db',
+    },
+    { apiKey: 'fallback-key', projectId: 'fallback-proj', firestoreDatabaseId: 'fallback-db' }
+  );
+  assert.equal(fromIndividual.apiKey, 'env-key');
+  assert.equal(fromIndividual.projectId, 'env-proj');
+  assert.equal(fromIndividual.firestoreDatabaseId, 'env-db');
+
+  const fromFallback = resolveFirebaseConfig(
+    {},
+    { apiKey: 'local-key', projectId: 'local-proj', firestoreDatabaseId: 'local-db' }
+  );
+  assert.equal(isFirebaseConfigured(fromFallback), true);
+  assert.equal(fromFallback.apiKey, 'local-key');
 });
 
