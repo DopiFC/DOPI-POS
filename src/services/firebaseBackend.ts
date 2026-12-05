@@ -19,6 +19,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  getFirestore,
   increment,
   initializeFirestore,
   limit,
@@ -204,15 +205,19 @@ class FirebaseBackend implements DopiBackend {
     if (!this.app) {
       this.app = initializeApp(firebaseConfig);
       this.auth = getAuth(this.app);
-      this.db = initializeFirestore(
-        this.app,
-        {
-          localCache: persistentLocalCache({
-            tabManager: persistentMultipleTabManager(),
-          }),
-        },
-        firebaseConfig.firestoreDatabaseId
-      );
+      try {
+        this.db = initializeFirestore(
+          this.app,
+          {
+            localCache: persistentLocalCache({
+              tabManager: persistentMultipleTabManager(),
+            }),
+          },
+          firebaseConfig.firestoreDatabaseId
+        );
+      } catch {
+        this.db = getFirestore(this.app, firebaseConfig.firestoreDatabaseId);
+      }
       if (!this.connectionTested) {
         this.connectionTested = true;
         void this.testConnection(this.db);

@@ -1,3 +1,4 @@
+import firebaseAppletConfig from '../../firebase-applet-config.json';
 import type { ChannelCommissionConfig, LoyaltyConfig, SalesChannel } from '../types/pos';
 
 export interface FirebaseWebConfig {
@@ -64,15 +65,10 @@ export function resolveFirebaseConfig(
   };
 }
 
-// Optional build-time inclusion: loads local firebase-applet-config.json in AI Studio,
-// and gracefully resolves to {} on GitHub Actions where that file is gitignored.
-const localConfigModules =
-  typeof import.meta !== 'undefined' && typeof import.meta.glob === 'function'
-    ? import.meta.glob<{ default: Partial<FirebaseWebConfig> }>('/firebase-applet-config.json', { eager: true })
-    : {};
-
 const localAppletConfig: Partial<FirebaseWebConfig> =
-  Object.values(localConfigModules)[0]?.default ?? {};
+  firebaseAppletConfig && typeof firebaseAppletConfig === 'object'
+    ? (firebaseAppletConfig as Partial<FirebaseWebConfig>)
+    : {};
 
 const runtimeEnv: EnvRecord =
   typeof import.meta !== 'undefined' && import.meta.env

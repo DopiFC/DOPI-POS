@@ -35,6 +35,7 @@ import {
 } from './posMath';
 import {
   DOPI_INCOME_APP_URL,
+  firebaseConfig,
   isFirebaseConfigured,
   MASTER_PLANS,
   resolveFirebaseConfig,
@@ -577,5 +578,9 @@ test('resolveFirebaseConfig prioritizes VITE env vars and VITE_FIREBASE_CONFIG_J
   );
   assert.equal(isFirebaseConfigured(fromFallback), true);
   assert.equal(fromFallback.apiKey, 'local-key');
+
+  assert.equal(isFirebaseConfigured(firebaseConfig), true);
+  assert.equal(firebaseConfig.firestoreDatabaseId, 'ai-studio-dopipos-8e9e3a01-8833-4b3f-a4b4-29686b6f3247');
 });
+
 
