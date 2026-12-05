@@ -1,0 +1,467 @@
+export type UserRole = 'owner' | 'super_admin' | 'order' | 'cashier';
+
+export type StaffRole = 'order' | 'cashier';
+
+export type NavTab =
+  | 'pos'
+  | 'online'
+  | 'customers'
+  | 'debts'
+  | 'cash'
+  | 'inventory'
+  | 'menu'
+  | 'staff'
+  | 'reports'
+  | 'settings'
+  | 'admin';
+
+export type SalesChannel = 'dine_in' | 'takeaway' | 'grabfood' | 'shopeefood' | 'befood';
+
+export type ChannelCommissionConfig = Record<SalesChannel, number>;
+
+export type CustomerGroup = 'retail' | 'regular' | 'vip' | 'wholesale';
+
+export type OnlineChannel = 'facebook' | 'zalo' | 'instagram' | 'grab_shopee' | 'self_delivery';
+
+export type DeliveryCarrier =
+  | 'Tự giao'
+  | 'Ahamove'
+  | 'GrabExpress'
+  | 'GHN'
+  | 'GHTK'
+  | 'ViettelPost';
+
+export type OnlineDeliveryStatus = 'pending' | 'shipping' | 'completed' | 'cancelled';
+
+export interface OnlineDeliveryInfo {
+  onlineChannel: OnlineChannel;
+  carrier: DeliveryCarrier;
+  shippingFee: number;
+  trackingCode: string;
+  address: string;
+  deliveryStatus: OnlineDeliveryStatus;
+  codAmount: number;
+  rawMessage?: string;
+}
+
+export type QuickReplyCategory = 'greeting' | 'shipping' | 'confirm' | 'review' | 'other';
+
+export interface QuickReply {
+  id: string;
+  title: string;
+  category: QuickReplyCategory;
+  content: string;
+  createdAt: number;
+}
+
+export interface LoyaltyConfig {
+  enabled: boolean;
+  vndPerPoint: number; // VD: 10000đ = 1 điểm
+  pointRedeemValue: number; // VD: 1 điểm = 1000đ giảm giá
+}
+
+export interface BankConfig {
+  bankBin: string;
+  bankShortName: string;
+  accountNo: string;
+  accountName: string;
+}
+
+export interface StoreProfile {
+  id: string;
+  storeCode: string; // VD: DOPI-4829
+  name: string;
+  ownerUid: string;
+  ownerEmail: string;
+  address: string;
+  phone: string;
+  receiptFooter: string;
+  logoBase64?: string;
+  quickReplies?: QuickReply[];
+  bank: BankConfig;
+  channelCommissions?: ChannelCommissionConfig;
+  loyaltyConfig?: LoyaltyConfig;
+  createdAt: number;
+  trialEndsAt: number;
+  licenseEndsAt: number | null;
+  planLabel: string;
+}
+
+export interface AuthSession {
+  uid: string;
+  email: string;
+  name: string;
+  phone?: string;
+  role: UserRole;
+  storeId: string;
+  storeCode?: string;
+  staffCredentialHash?: string;
+  isSuperAdmin: boolean;
+  emailVerified?: boolean;
+}
+
+export type TableStatus = 'available' | 'serving' | 'waiting_payment';
+
+export interface DiningTable {
+  id: string;
+  name: string;
+  zone: string;
+  seats: number;
+  status: TableStatus;
+  activeOrderId: string | null;
+  openedAt: number | null;
+}
+
+export interface RecipeIngredient {
+  ingredientId: string;
+  quantity: number; // theo đơn vị cơ bản (g, ml, cái...)
+}
+
+export interface ComboComponent {
+  menuItemId: string;
+  menuItemName: string;
+  quantity: number;
+}
+
+export interface MenuItem {
+  id: string;
+  sku?: string; // VD: SP001
+  name: string;
+  category: string;
+  unit?: string; // VD: Ly, Phần, Bịch, Set, Hộp, Chai
+  price: number; // Giá bán hiện tại tại quán / giá ưu đãi
+  originalPrice?: number; // Giá niêm yết gốc (nếu có giảm giá)
+  /** Giá bán riêng trên từng kênh đối tác (VD: GrabFood, ShopeeFood, BeFood) */
+  channelPrices?: Partial<Record<SalesChannel, number>>;
+  description: string;
+  available: boolean;
+  isDrink: boolean;
+  accentColor: string;
+  imageUrl?: string;
+  recipe: RecipeIngredient[];
+  isCombo?: boolean;
+  comboItems?: ComboComponent[];
+}
+
+export interface Promotion {
+  id: string;
+  code: string;
+  name: string;
+  discountType: 'percent' | 'amount';
+  discountValue: number;
+  minOrderAmount: number;
+  happyHourStart?: string; // HH:mm VD: "14:00"
+  happyHourEnd?: string; // HH:mm VD: "17:00"
+  active: boolean;
+  createdAt: number;
+}
+
+export interface CustomerProfile {
+  id: string; // normalized phone
+  code?: string; // VD: KH001
+  phone: string;
+  name: string;
+  address?: string;
+  group?: CustomerGroup;
+  notes?: string;
+  points: number;
+  totalSpent: number;
+  visitCount: number;
+  lastVisitAt: number;
+  createdAt: number;
+}
+
+export interface DebtPaymentLog {
+  id: string;
+  amount: number;
+  method: 'cash' | 'transfer';
+  note: string;
+  collectedByName: string;
+  collectedAt: number;
+}
+
+export interface CustomerDebt {
+  id: string;
+  orderId: string;
+  orderCode: string;
+  tableName: string;
+  customerName: string;
+  customerPhone: string;
+  note: string;
+  amount: number;
+  paidAmount: number;
+  status: 'unpaid' | 'paid';
+  payments: DebtPaymentLog[];
+  createdByName: string;
+  createdAt: number;
+  settledAt?: number | null;
+}
+
+export interface SelectedTopping {
+  id: string;
+  name: string;
+  price: number;
+}
+
+export type OrderItemStatus = 'active' | 'cancelled';
+
+export interface OrderItem {
+  id: string;
+  orderId: string;
+  tableId: string;
+  tableName: string;
+  menuItemId: string;
+  menuItemName: string;
+  unit?: string;
+  quantity: number;
+  basePrice: number;
+  originalPrice?: number;
+  unitPrice: number;
+  unitCogs: number;
+  size: 'S' | 'M' | 'L';
+  sugar: string;
+  ice: string;
+  toppings: SelectedTopping[];
+  note: string;
+  status: OrderItemStatus;
+  /** Legacy compatibility field for pre-upgrade Firestore docs */
+  kdsStatus?: string;
+  orderedByName: string;
+  orderedByRole: UserRole;
+  orderedAt: number;
+  updatedAt: number;
+}
+
+export type PaymentMethod = 'cash' | 'transfer' | 'mixed' | 'debt';
+
+export interface Order {
+  id: string;
+  orderCode: string;
+  tableId: string;
+  tableName: string;
+  channel: SalesChannel;
+  platformFeePercent: number;
+  platformFeeAmount: number;
+  status: 'open' | 'waiting_payment' | 'paid' | 'cancelled';
+  subtotal: number;
+  discountType: 'percent' | 'amount';
+  discountValue: number;
+  discountAmount: number;
+  promotionCode?: string;
+  promotionName?: string;
+  pointsRedeemed?: number;
+  pointsDiscount?: number;
+  pointsEarned?: number;
+  customerId?: string;
+  customerPhone?: string;
+  customerName?: string;
+  orderNote?: string;
+  orderType?: 'pos' | 'online';
+  delivery?: OnlineDeliveryInfo;
+  debtId?: string;
+  vatPercent: number;
+  vatAmount: number;
+  totalAmount: number;
+  totalCogs: number;
+  paymentMethod: PaymentMethod | null;
+  cashPaid: number;
+  transferPaid: number;
+  changeGiven: number;
+  createdByName: string;
+  paidByName?: string;
+  createdAt: number;
+  paidAt: number | null;
+}
+
+export interface IngredientImportLog {
+  id: string;
+  quantityPurchaseUnit: number;
+  importPrice: number;
+  note: string;
+  createdAt: number;
+  actorName: string;
+}
+
+export interface Ingredient {
+  id: string;
+  code?: string; // VD: NL01
+  name: string;
+  baseUnit: string; // g, ml, quả, cái
+  purchaseUnit: string; // kg, lít, hộp, cây, bịch, cái
+  conversionRate: number; // VD: 1000 (1 kg = 1000 g)
+  lastImportPrice: number; // giá nhập cho 1 đơn vị mua (VD: 180.000đ/kg)
+  currentStock: number; // tồn kho tính theo baseUnit
+  minThreshold: number; // định mức cảnh báo theo baseUnit
+  history: IngredientImportLog[];
+}
+
+export interface Supplier {
+  id: string;
+  name: string;
+  phone: string;
+  address: string;
+  category: string;
+  note: string;
+  createdAt: number;
+}
+
+export interface PurchaseOrderLine {
+  ingredientId: string;
+  ingredientName: string;
+  purchaseUnit: string;
+  baseUnit: string;
+  conversionRate: number;
+  quantityPurchaseUnit: number;
+  unitPrice: number;
+  lineTotal: number;
+}
+
+export interface PurchaseOrder {
+  id: string;
+  code: string;
+  supplierId: string;
+  supplierName: string;
+  items: PurchaseOrderLine[];
+  discountAmount: number;
+  shippingFee: number;
+  totalAmount: number;
+  paymentMethod: 'cash' | 'transfer' | 'debt';
+  paidFromShift: boolean;
+  note: string;
+  createdByName: string;
+  createdAt: number;
+}
+
+export type StockMovementType = 'import' | 'sale' | 'adjustment';
+
+export interface StockMovement {
+  id: string;
+  ingredientId: string;
+  ingredientName: string;
+  baseUnit: string;
+  type: StockMovementType;
+  deltaBaseQty: number;
+  previousStock: number;
+  newStock: number;
+  unitCostAtTime: number;
+  referenceCode: string;
+  note: string;
+  actorName: string;
+  createdAt: number;
+}
+
+export interface StaffMember {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  role: StaffRole;
+  active: boolean;
+  createdAt: number;
+}
+
+export interface CashVoucher {
+  id: string;
+  type: 'in' | 'out';
+  amount: number;
+  reason: string;
+  createdByName: string;
+  createdAt: number;
+}
+
+export interface CashShift {
+  id: string;
+  openedByName: string;
+  openedAt: number;
+  openingCash: number;
+  cashSales: number;
+  transferSales: number;
+  vouchers: CashVoucher[];
+  status: 'open' | 'closed';
+  closedByName?: string;
+  closedAt?: number;
+  expectedCash?: number;
+  actualCash?: number;
+  variance?: number;
+  closeNote?: string;
+}
+
+export type AuditActionType =
+  | 'cancel_item'
+  | 'delete_order'
+  | 'high_discount'
+  | 'table_transfer'
+  | 'table_merge'
+  | 'shift_variance'
+  | 'stock_adjustment'
+  | 'purchase_order'
+  | 'debt_created'
+  | 'debt_collected'
+  | 'online_order';
+
+export interface AuditLog {
+  id: string;
+  action: AuditActionType;
+  actorName: string;
+  actorRole: UserRole;
+  details: string;
+  amountImpact: number;
+  createdAt: number;
+}
+
+export type LicenseKeyStatus = 'unused' | 'active' | 'revoked';
+
+export interface LicenseKey {
+  code: string;
+  planId: '1M' | '3M' | '6M' | '1Y';
+  durationDays: number;
+  priceVnd: number;
+  status: LicenseKeyStatus;
+  note: string;
+  createdAt: number;
+  activatedByUid?: string;
+  activatedByEmail?: string;
+  activatedStoreId?: string;
+  activatedAt?: number;
+  expiresAt?: number;
+}
+
+export interface SystemAnnouncement {
+  id: string;
+  version: string; // VD: "v3.3", "Thông báo", "Bảo trì"
+  title: string;
+  content: string; // Nội dung chi tiết (hỗ trợ nhiều dòng gạch đầu dòng)
+  pinned?: boolean;
+  published: boolean;
+  createdAt: number;
+  updatedAt: number;
+  createdByEmail?: string;
+}
+
+export type ToastKind = 'success' | 'info' | 'warning' | 'error' | 'order';
+
+export interface ToastMessage {
+  id: string;
+  kind: ToastKind;
+  title: string;
+  description?: string;
+  orderId?: string;
+}
+
+export interface StoreSnapshot {
+  store: StoreProfile;
+  tables: DiningTable[];
+  menuItems: MenuItem[];
+  promotions: Promotion[];
+  customers: CustomerProfile[];
+  debts: CustomerDebt[];
+  orders: Order[];
+  orderItems: OrderItem[];
+  ingredients: Ingredient[];
+  suppliers: Supplier[];
+  purchaseOrders: PurchaseOrder[];
+  stockMovements: StockMovement[];
+  staff: StaffMember[];
+  shifts: CashShift[];
+  auditLogs: AuditLog[];
+}

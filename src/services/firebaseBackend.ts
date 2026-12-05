@@ -1,0 +1,2653 @@
+import { initializeApp, type FirebaseApp } from 'firebase/app';
+import {
+  createUserWithEmailAndPassword,
+  getAuth,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  sendEmailVerification,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  type Auth,
+  type User,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  increment,
+  initializeFirestore,
+  limit,
+  onSnapshot,
+  orderBy,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  query,
+  runTransaction,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  type Firestore,
+} from 'firebase/firestore';
+import {
+  DEFAULT_CHANNEL_COMMISSIONS,
+  DEFAULT_LOYALTY_CONFIG,
+  firebaseConfig,
+  MASTER_PLANS,
+  SUPER_ADMIN_EMAIL,
+  TRIAL_DURATION_MS,
+} from '../config/firebaseConfig';
+import type {
+  AuditLog,
+  AuthSession,
+  CashShift,
+  CashVoucher,
+  CustomerDebt,
+  CustomerProfile,
+  DeliveryCarrier,
+  DiningTable,
+  Ingredient,
+  LicenseKey,
+  MenuItem,
+  OnlineDeliveryStatus,
+  Order,
+  OrderItem,
+  Promotion,
+  PurchaseOrder,
+  RecipeIngredient,
+  SalesChannel,
+  StaffMember,
+  StaffRole,
+  StockMovement,
+  StoreProfile,
+  StoreSnapshot,
+  Supplier,
+  SystemAnnouncement,
+  TableStatus,
+  UserRole,
+} from '../types/pos';
+import { stripVietnameseAccents } from '../data/recipeSuggestions';
+import {
+  computeIngredientUnitCost,
+  computeItemUnitPrice,
+  computeLoyaltyPointsEarned,
+  computeOrderTotals,
+  computePlatformFee,
+  computePurchaseOrderTotals,
+  computeShiftSummary,
+  computeStockDeductions,
+  extendLicenseExpiry,
+  generateId,
+  generateLicenseKeyCode,
+  generateNextCode,
+  generateOrderCode,
+  generatePurchaseCode,
+  generateStoreCode,
+  hashStaffCredential,
+  isItemCancelled,
+  normalizeEmail,
+  normalizePhone,
+  normalizeStoreCode,
+  resolveChannelCommissions,
+  resolveLoyaltyConfig,
+  resolveMenuItemPriceForChannel,
+} from '../utils/posMath';
+import type {
+  AddOrderItemPayload,
+  AdjustStockPayload,
+  AdminOverviewData,
+  CheckoutOrderPayload,
+  CollectDebtPayload,
+  CreateOnlineOrderPayload,
+  CreatePurchaseOrderPayload,
+  DopiBackend,
+} from './backendTypes';
+
+const STAFF_SESSION_KEY = 'dopi_pos_firebase_staff_session_v2';
+
+enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+function normalizeStaffRole(raw?: string): StaffRole {
+  return raw === 'cashier' ? 'cashier' : 'order';
+}
+
+function mapFirebaseAuthError(err: unknown): Error {
+  const code = (err as { code?: string })?.code || '';
+  if (code === 'auth/operation-not-allowed' || code === 'auth/configuration-not-found') {
+    return new Error('Phương thức Email/Mật khẩu chưa được bật. Vui lòng sử dụng nút "Đăng nhập nhanh với Google".');
+  }
+  if (code === 'auth/email-already-in-use') {
+    return new Error('Email này đã được đăng ký. Vui lòng chuyển sang Đăng nhập.');
+  }
+  if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
+    return new Error('Email hoặc mật khẩu không chính xác.');
+  }
+  if (code === 'auth/weak-password') {
+    return new Error('Mật khẩu phải có ít nhất 6 ký tự.');
+  }
+  if (code === 'auth/popup-closed-by-user') {
+    return new Error('Bạn đã đóng cửa sổ đăng nhập Google.');
+  }
+  return err instanceof Error ? err : new Error('Đăng nhập thất bại. Vui lòng thử lại.');
+}
+
+class FirebaseBackend implements DopiBackend {
+  readonly mode = 'firebase' as const;
+  private app: FirebaseApp | null = null;
+  private auth: Auth | null = null;
+  private db: Firestore | null = null;
+  private connectionTested = false;
+
+  private ensureInit(): { app: FirebaseApp; auth: Auth; db: Firestore } {
+    if (!this.app) {
+      this.app = initializeApp(firebaseConfig);
+      this.auth = getAuth(this.app);
+      this.db = initializeFirestore(
+        this.app,
+        {
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+      if (!this.connectionTested) {
+        this.connectionTested = true;
+        void this.testConnection(this.db);
+      }
+    }
+    return { app: this.app, auth: this.auth!, db: this.db! };
+  }
+
+  private async testConnection(db: Firestore): Promise<void> {
+    try {
+      await getDocFromServer(doc(db, 'test', 'connection'));
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('the client is offline')) {
+        console.error('Please check your Firebase configuration.');
+      }
+    }
+  }
+
+  private handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+    const auth = this.auth;
+    const errInfo: FirestoreErrorInfo = {
+      error: error instanceof Error ? error.message : String(error),
+      authInfo: {
+        userId: auth?.currentUser?.uid,
+        email: auth?.currentUser?.email,
+        emailVerified: auth?.currentUser?.emailVerified,
+        isAnonymous: auth?.currentUser?.isAnonymous,
+        tenantId: auth?.currentUser?.tenantId,
+        providerInfo:
+          auth?.currentUser?.providerData?.map((provider) => ({
+            providerId: provider.providerId,
+            email: provider.email,
+          })) || [],
+      },
+      operationType,
+      path,
+    };
+    console.error('Firestore Error: ', JSON.stringify(errInfo));
+    throw new Error(JSON.stringify(errInfo));
+  }
+
+  private async allocateUniqueStoreCode(db: Firestore): Promise<string> {
+    for (let i = 0; i < 10; i++) {
+      const candidate = generateStoreCode();
+      const existing = await getDoc(doc(db, 'store_codes', candidate));
+      if (!existing.exists()) {
+        return candidate;
+      }
+    }
+    return `DOPI-${Date.now().toString(36).slice(-4).toUpperCase()}`;
+  }
+
+  private async syncStoreCodeIndex(db: Firestore, store: StoreProfile): Promise<void> {
+    if (!store.storeCode) return;
+    await setDoc(
+      doc(db, 'store_codes', store.storeCode),
+      {
+        storeCode: store.storeCode,
+        storeId: store.id,
+        storeName: store.name,
+        ownerUid: store.ownerUid,
+        trialEndsAt: store.trialEndsAt,
+        licenseEndsAt: store.licenseEndsAt ?? null,
+      },
+      { merge: true }
+    );
+  }
+
+  private async ensureOwnerStore(db: Firestore, user: User, defaultStoreName?: string): Promise<{ storeId: string; storeCode: string }> {
+    const q = query(collection(db, 'stores'), where('ownerUid', '==', user.uid));
+    let snap;
+    try {
+      snap = await getDocs(q);
+    } catch (err) {
+      this.handleFirestoreError(err, OperationType.LIST, 'stores');
+    }
+
+    if (!snap.empty) {
+      const existingDoc = snap.docs[0];
+      const existingStore = existingDoc.data() as StoreProfile;
+      let storeCode = existingStore.storeCode;
+
+      if (!storeCode) {
+        storeCode = await this.allocateUniqueStoreCode(db);
+        const patched: StoreProfile = {
+          ...existingStore,
+          storeCode,
+          channelCommissions: resolveChannelCommissions(existingStore.channelCommissions),
+          loyaltyConfig: resolveLoyaltyConfig(existingStore.loyaltyConfig),
+        };
+        await updateDoc(existingDoc.ref, {
+          storeCode,
+          channelCommissions: patched.channelCommissions,
+          loyaltyConfig: patched.loyaltyConfig,
+        });
+        await this.syncStoreCodeIndex(db, patched);
+      } else {
+        // Đảm bảo chỉ mục store_codes luôn đồng bộ
+        await this.syncStoreCodeIndex(db, existingStore).catch(() => {});
+      }
+      return { storeId: existingDoc.id, storeCode };
+    }
+
+    const now = Date.now();
+    const storeId = `store_${user.uid.slice(0, 12)}`;
+    const email = normalizeEmail(user.email || '');
+    const storeName = defaultStoreName?.trim() || `${user.displayName || 'Quán'} DOPI POS`;
+    const storeCode = await this.allocateUniqueStoreCode(db);
+
+    const store: StoreProfile = {
+      id: storeId,
+      storeCode,
+      name: storeName,
+      ownerUid: user.uid,
+      ownerEmail: email,
+      address: '',
+      phone: '',
+      receiptFooter: 'Cảm ơn quý khách! Hẹn gặp lại.',
+      bank: {
+        bankBin: '970422',
+        bankShortName: 'MB',
+        accountNo: '',
+        accountName: storeName.toUpperCase(),
+      },
+      channelCommissions: { ...DEFAULT_CHANNEL_COMMISSIONS },
+      loyaltyConfig: { ...DEFAULT_LOYALTY_CONFIG },
+      createdAt: now,
+      trialEndsAt: now + TRIAL_DURATION_MS,
+      licenseEndsAt: null,
+      planLabel: 'Dùng thử 24h · Master Business',
+    };
+
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'stores', storeId), store);
+      batch.set(doc(db, 'store_codes', storeCode), {
+        storeCode,
+        storeId,
+        storeName,
+        ownerUid: user.uid,
+        trialEndsAt: store.trialEndsAt,
+        licenseEndsAt: null,
+      });
+      await batch.commit();
+    } catch (err) {
+      this.handleFirestoreError(err, OperationType.WRITE, `stores/${storeId}`);
+    }
+    return { storeId, storeCode };
+  }
+
+  async restoreSession(): Promise<AuthSession | null> {
+    const { auth, db } = this.ensureInit();
+
+    // 1. Kiểm tra phiên nhân viên lưu cục bộ (KHÔNG dùng signInAnonymously)
+    const savedStaff = localStorage.getItem(STAFF_SESSION_KEY);
+    if (savedStaff) {
+      try {
+        const parsed = JSON.parse(savedStaff) as AuthSession;
+        const cleanCode = normalizeStoreCode(parsed.storeCode || '');
+        if (!cleanCode || !parsed.storeId) {
+          localStorage.removeItem(STAFF_SESSION_KEY);
+        } else {
+          const codeSnap = await getDoc(doc(db, 'store_codes', cleanCode));
+          if (!codeSnap.exists()) {
+            localStorage.removeItem(STAFF_SESSION_KEY);
+          } else {
+            const codeData = codeSnap.data() as {
+              storeId: string;
+              storeCode: string;
+              trialEndsAt?: number;
+              licenseEndsAt?: number | null;
+            };
+            const effectiveEnd = Math.max(codeData.trialEndsAt || 0, codeData.licenseEndsAt || 0);
+            if (effectiveEnd <= Date.now()) {
+              localStorage.removeItem(STAFF_SESSION_KEY);
+            } else {
+              const hash =
+                parsed.staffCredentialHash ||
+                hashStaffCredential(parsed.email, parsed.phone || '', codeData.storeId);
+              const lookupSnap = await getDoc(doc(db, 'staff_lookup', hash));
+              if (
+                lookupSnap.exists() &&
+                lookupSnap.data().active &&
+                lookupSnap.data().storeId === codeData.storeId
+              ) {
+                const lookupData = lookupSnap.data();
+                return {
+                  ...parsed,
+                  storeId: codeData.storeId,
+                  storeCode: codeData.storeCode,
+                  staffCredentialHash: hash,
+                  role: normalizeStaffRole(lookupData.role),
+                  name: lookupData.name || parsed.name,
+                  isSuperAdmin: false,
+                };
+              }
+              localStorage.removeItem(STAFF_SESSION_KEY);
+            }
+          }
+        }
+      } catch {
+        localStorage.removeItem(STAFF_SESSION_KEY);
+      }
+    }
+
+    // 2. Kiểm tra phiên Chủ quán qua Firebase Auth
+    const user = await new Promise<User | null>((resolve) => {
+      const unsub = onAuthStateChanged(auth, (u) => {
+        unsub();
+        resolve(u);
+      });
+    });
+
+    if (!user || user.isAnonymous || !user.email) return null;
+
+    const { storeId, storeCode } = await this.ensureOwnerStore(db, user);
+    const email = normalizeEmail(user.email);
+    const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
+
+    return {
+      uid: user.uid,
+      email,
+      name: user.displayName || email.split('@')[0],
+      role: isSuperAdmin ? 'super_admin' : 'owner',
+      storeId,
+      storeCode,
+      isSuperAdmin,
+      emailVerified: Boolean(user.emailVerified),
+    };
+  }
+
+  async registerOwner(params: { email: string; password: string; storeName: string; ownerName: string }): Promise<AuthSession> {
+    const { auth, db } = this.ensureInit();
+    const email = normalizeEmail(params.email);
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, email, params.password);
+      if (params.ownerName.trim()) {
+        await updateProfile(cred.user, { displayName: params.ownerName.trim() });
+      }
+      localStorage.removeItem(STAFF_SESSION_KEY);
+      const { storeId, storeCode } = await this.ensureOwnerStore(db, cred.user, params.storeName);
+      const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
+
+      return {
+        uid: cred.user.uid,
+        email,
+        name: params.ownerName.trim() || email.split('@')[0],
+        role: isSuperAdmin ? 'super_admin' : 'owner',
+        storeId,
+        storeCode,
+        isSuperAdmin,
+        emailVerified: Boolean(cred.user.emailVerified),
+      };
+    } catch (err) {
+      throw mapFirebaseAuthError(err);
+    }
+  }
+
+  async loginOwner(params: { email: string; password: string }): Promise<AuthSession> {
+    const { auth, db } = this.ensureInit();
+    const email = normalizeEmail(params.email);
+    try {
+      const cred = await signInWithEmailAndPassword(auth, email, params.password);
+      localStorage.removeItem(STAFF_SESSION_KEY);
+      const { storeId, storeCode } = await this.ensureOwnerStore(db, cred.user);
+      const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
+
+      return {
+        uid: cred.user.uid,
+        email,
+        name: cred.user.displayName || email.split('@')[0],
+        role: isSuperAdmin ? 'super_admin' : 'owner',
+        storeId,
+        storeCode,
+        isSuperAdmin,
+        emailVerified: Boolean(cred.user.emailVerified),
+      };
+    } catch (err) {
+      throw mapFirebaseAuthError(err);
+    }
+  }
+
+  async loginWithGoogle(): Promise<AuthSession> {
+    const { auth, db } = this.ensureInit();
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    try {
+      const cred = await signInWithPopup(auth, provider);
+      localStorage.removeItem(STAFF_SESSION_KEY);
+      const email = normalizeEmail(cred.user.email || '');
+      const { storeId, storeCode } = await this.ensureOwnerStore(db, cred.user);
+      const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
+
+      return {
+        uid: cred.user.uid,
+        email,
+        name: cred.user.displayName || email.split('@')[0],
+        role: isSuperAdmin ? 'super_admin' : 'owner',
+        storeId,
+        storeCode,
+        isSuperAdmin,
+        emailVerified: Boolean(cred.user.emailVerified),
+      };
+    } catch (err) {
+      throw mapFirebaseAuthError(err);
+    }
+  }
+
+  async sendVerificationEmail(): Promise<void> {
+    const { auth } = this.ensureInit();
+    if (!auth.currentUser) {
+      throw new Error('Phiên đăng nhập chưa sẵn sàng.');
+    }
+    await sendEmailVerification(auth.currentUser);
+  }
+
+  async refreshAuthSession(): Promise<AuthSession | null> {
+    const { auth, db } = this.ensureInit();
+    const user = auth.currentUser;
+    if (!user || user.isAnonymous || !user.email) return null;
+    await user.reload();
+    await user.getIdToken(true);
+    const { storeId, storeCode } = await this.ensureOwnerStore(db, user);
+    const email = normalizeEmail(user.email);
+    const isSuperAdmin = email === normalizeEmail(SUPER_ADMIN_EMAIL);
+    return {
+      uid: user.uid,
+      email,
+      name: user.displayName || email.split('@')[0],
+      role: isSuperAdmin ? 'super_admin' : 'owner',
+      storeId,
+      storeCode,
+      isSuperAdmin,
+      emailVerified: Boolean(user.emailVerified),
+    };
+  }
+
+  async loginStaff(params: { storeCode: string; email: string; phone: string }): Promise<AuthSession> {
+    const { db } = this.ensureInit();
+    const storeCode = normalizeStoreCode(params.storeCode);
+    const email = normalizeEmail(params.email);
+    const phone = normalizePhone(params.phone);
+
+    if (!storeCode) {
+      throw new Error('Vui lòng nhập ID Quán (VD: DOPI-4829).');
+    }
+    if (!email || !phone) {
+      throw new Error('Vui lòng nhập đầy đủ ID Quán, Email và Số điện thoại nhân viên.');
+    }
+
+    // Bước 1: Kiểm tra ID Quán
+    let codeSnap;
+    try {
+      codeSnap = await getDoc(doc(db, 'store_codes', storeCode));
+    } catch (err) {
+      this.handleFirestoreError(err, OperationType.GET, `store_codes/${storeCode}`);
+    }
+
+    if (!codeSnap.exists()) {
+      throw new Error('ID Quán không tồn tại, vui lòng kiểm tra lại.');
+    }
+
+    const codeData = codeSnap.data() as {
+      storeId: string;
+      storeCode: string;
+      storeName?: string;
+      trialEndsAt?: number;
+      licenseEndsAt?: number | null;
+    };
+
+    // Bước 2: Kiểm tra hạn gói Dùng thử 24h hoặc Master Business
+    const effectiveEnd = Math.max(codeData.trialEndsAt || 0, codeData.licenseEndsAt || 0);
+    if (effectiveEnd <= Date.now()) {
+      throw new Error('Quán đã hết hạn gói dịch vụ, vui lòng liên hệ chủ quán gia hạn.');
+    }
+
+    // Bước 3: Tra cứu chính xác cặp Email + SĐT thuộc đúng storeId (không cần signInAnonymously)
+    const scopedHash = hashStaffCredential(email, phone, codeData.storeId);
+    let matchedHash = scopedHash;
+    let snap;
+    try {
+      snap = await getDoc(doc(db, 'staff_lookup', scopedHash));
+      if (!snap.exists()) {
+        // Fallback tương thích ngược cho tài khoản nhân viên tạo trước bản nâng cấp
+        const legacyHash = hashStaffCredential(email, phone);
+        const legacySnap = await getDoc(doc(db, 'staff_lookup', legacyHash));
+        if (legacySnap.exists() && legacySnap.data().storeId === codeData.storeId) {
+          snap = legacySnap;
+          matchedHash = legacyHash;
+        }
+      }
+    } catch (err) {
+      this.handleFirestoreError(err, OperationType.GET, `staff_lookup/${scopedHash}`);
+    }
+
+    if (!snap.exists() || snap.data().storeId !== codeData.storeId) {
+      throw new Error('Email hoặc Số điện thoại không khớp với nhân viên thuộc quán này.');
+    }
+
+    const data = snap.data();
+    if (!data.active) {
+      throw new Error('Tài khoản nhân viên đang bị tạm khóa bởi Chủ quán.');
+    }
+
+    const session: AuthSession = {
+      uid: data.staffId,
+      email,
+      name: data.name,
+      phone,
+      role: normalizeStaffRole(data.role),
+      storeId: codeData.storeId,
+      storeCode: codeData.storeCode,
+      staffCredentialHash: matchedHash,
+      isSuperAdmin: false,
+    };
+    localStorage.setItem(STAFF_SESSION_KEY, JSON.stringify(session));
+    return session;
+  }
+
+  watchStaffAccess(session: AuthSession, onRevoked: (reason: string) => void): () => void {
+    if (session.role === 'owner' || session.role === 'super_admin') {
+      return () => {};
+    }
+    const { db } = this.ensureInit();
+    const hash =
+      session.staffCredentialHash ||
+      hashStaffCredential(session.email, session.phone || '', session.storeId);
+
+    const unsubStaff = onSnapshot(
+      doc(db, 'staff_lookup', hash),
+      (snap) => {
+        if (!snap.exists()) {
+          localStorage.removeItem(STAFF_SESSION_KEY);
+          onRevoked('Tài khoản nhân viên của bạn đã bị Chủ quán xóa khỏi hệ thống.');
+          return;
+        }
+        const data = snap.data();
+        if (!data.active) {
+          localStorage.removeItem(STAFF_SESSION_KEY);
+          onRevoked('Tài khoản nhân viên của bạn vừa bị Chủ quán tạm khóa quyền truy cập.');
+        }
+      },
+      () => {
+        // Không làm treo phiên nếu tạm mất mạng
+      }
+    );
+
+    const unsubStoreCode = session.storeCode
+      ? onSnapshot(
+          doc(db, 'store_codes', normalizeStoreCode(session.storeCode)),
+          (snap) => {
+            if (!snap.exists()) return;
+            const data = snap.data() as { trialEndsAt?: number; licenseEndsAt?: number | null };
+            const effectiveEnd = Math.max(data.trialEndsAt || 0, data.licenseEndsAt || 0);
+            if (effectiveEnd <= Date.now()) {
+              localStorage.removeItem(STAFF_SESSION_KEY);
+              onRevoked('Quán đã hết hạn gói dịch vụ, vui lòng liên hệ chủ quán gia hạn.');
+            }
+          },
+          () => {}
+        )
+      : () => {};
+
+    return () => {
+      unsubStaff();
+      unsubStoreCode();
+    };
+  }
+
+  async logout(): Promise<void> {
+    const { auth } = this.ensureInit();
+    localStorage.removeItem(STAFF_SESSION_KEY);
+    if (auth.currentUser) {
+      await signOut(auth).catch(() => {});
+    }
+  }
+
+  subscribeStore(
+    storeId: string,
+    onData: (snapshot: StoreSnapshot) => void,
+    onError?: (err: Error) => void,
+    role: UserRole = 'owner'
+  ): () => void {
+    const { db } = this.ensureInit();
+    let store: StoreProfile | null = null;
+    let tables: DiningTable[] = [];
+    let menuItems: MenuItem[] = [];
+    let promotions: Promotion[] = [];
+    let customers: CustomerProfile[] = [];
+    let debts: CustomerDebt[] = [];
+    let orders: Order[] = [];
+    let orderItems: OrderItem[] = [];
+    let ingredients: Ingredient[] = [];
+    let suppliers: Supplier[] = [];
+    let purchaseOrders: PurchaseOrder[] = [];
+    let stockMovements: StockMovement[] = [];
+    let staff: StaffMember[] = [];
+    let shifts: CashShift[] = [];
+    let auditLogs: AuditLog[] = [];
+
+    let disposed = false;
+    let hasEmittedInitial = false;
+    let emitTimer: ReturnType<typeof setTimeout> | null = null;
+    const ready = {
+      store: false,
+      tables: false,
+      orders: false,
+      orderItems: false,
+    };
+
+    const flushEmit = () => {
+      emitTimer = null;
+      if (disposed || !store) return;
+      if (!ready.store || !ready.tables || !ready.orders || !ready.orderItems) return;
+      hasEmittedInitial = true;
+      onData({
+        store: {
+          ...store,
+          channelCommissions: resolveChannelCommissions(store.channelCommissions),
+          loyaltyConfig: resolveLoyaltyConfig(store.loyaltyConfig),
+        },
+        tables: [...tables].sort((a, b) => a.name.localeCompare(b.name, 'vi')),
+        menuItems: [...menuItems],
+        promotions: [...promotions].sort((a, b) => b.createdAt - a.createdAt),
+        customers: [...customers].sort((a, b) => b.points - a.points),
+        debts: [...debts].sort((a, b) => b.createdAt - a.createdAt),
+        orders: [...orders].sort((a, b) => b.createdAt - a.createdAt),
+        orderItems: [...orderItems].sort((a, b) => a.orderedAt - b.orderedAt),
+        ingredients: [...ingredients],
+        suppliers: [...suppliers].sort((a, b) => b.createdAt - a.createdAt),
+        purchaseOrders: [...purchaseOrders].sort((a, b) => b.createdAt - a.createdAt),
+        stockMovements: [...stockMovements].sort((a, b) => b.createdAt - a.createdAt),
+        staff: [...staff],
+        shifts: [...shifts].sort((a, b) => b.openedAt - a.openedAt),
+        auditLogs: [...auditLogs].sort((a, b) => b.createdAt - a.createdAt),
+      });
+    };
+
+    // Hydration barrier + 60ms coalesced batching so burst writes from multiple staff devices stay smooth
+    const emit = () => {
+      if (disposed || !store) return;
+      if (!ready.store || !ready.tables || !ready.orders || !ready.orderItems) return;
+      if (!hasEmittedInitial) {
+        flushEmit();
+        return;
+      }
+      if (emitTimer !== null) return;
+      emitTimer = setTimeout(flushEmit, 60);
+    };
+
+    const handleErr = (path: string, operation: OperationType) => (err: Error) => {
+      try {
+        this.handleFirestoreError(err, operation, path);
+      } catch (wrapped) {
+        onError?.(wrapped instanceof Error ? wrapped : err);
+      }
+    };
+
+    const isOwnerLike = role === 'owner' || role === 'super_admin';
+
+    // Luồng vận hành thực tế cho cả Chủ quán và Thiết bị nhân viên (không cần Anonymous Auth)
+    const unsubs: Array<() => void> = [
+      onSnapshot(
+        doc(db, 'stores', storeId),
+        (s) => {
+          if (s.exists()) {
+            store = s.data() as StoreProfile;
+            ready.store = true;
+            emit();
+          }
+        },
+        handleErr(`stores/${storeId}`, OperationType.GET)
+      ),
+      onSnapshot(
+        collection(db, 'stores', storeId, 'tables'),
+        (s) => {
+          tables = s.docs.map((d) => d.data() as DiningTable);
+          ready.tables = true;
+          emit();
+        },
+        handleErr(`stores/${storeId}/tables`, OperationType.LIST)
+      ),
+      onSnapshot(
+        collection(db, 'stores', storeId, 'menu_items'),
+        (s) => {
+          menuItems = s.docs.map((d) => d.data() as MenuItem);
+          emit();
+        },
+        handleErr(`stores/${storeId}/menu_items`, OperationType.LIST)
+      ),
+      onSnapshot(
+        collection(db, 'stores', storeId, 'promotions'),
+        (s) => {
+          promotions = s.docs.map((d) => d.data() as Promotion);
+          emit();
+        },
+        handleErr(`stores/${storeId}/promotions`, OperationType.LIST)
+      ),
+      onSnapshot(
+        query(collection(db, 'stores', storeId, 'orders'), orderBy('createdAt', 'desc'), limit(400)),
+        (s) => {
+          orders = s.docs.map((d) => {
+            const raw = d.data() as Order;
+            return {
+              ...raw,
+              channel: raw.channel || 'dine_in',
+              platformFeePercent: raw.platformFeePercent || 0,
+              platformFeeAmount: raw.platformFeeAmount || 0,
+            };
+          });
+          ready.orders = true;
+          emit();
+        },
+        handleErr(`stores/${storeId}/orders`, OperationType.LIST)
+      ),
+      onSnapshot(
+        query(collection(db, 'stores', storeId, 'order_items'), orderBy('orderedAt', 'desc'), limit(1200)),
+        (s) => {
+          orderItems = s.docs.map((d) => {
+            const raw = d.data() as OrderItem;
+            return {
+              ...raw,
+              status: isItemCancelled(raw) ? 'cancelled' : 'active',
+            };
+          });
+          ready.orderItems = true;
+          emit();
+        },
+        handleErr(`stores/${storeId}/order_items`, OperationType.LIST)
+      ),
+    ];
+
+    // CRM & Công nợ: Chủ quán & Thu ngân
+    if (isOwnerLike || role === 'cashier') {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'stores', storeId, 'customers'),
+          (s) => {
+            customers = s.docs.map((d) => d.data() as CustomerProfile);
+            emit();
+          },
+          handleErr(`stores/${storeId}/customers`, OperationType.LIST)
+        ),
+        onSnapshot(
+          collection(db, 'stores', storeId, 'debts'),
+          (s) => {
+            debts = s.docs.map((d) => d.data() as CustomerDebt);
+            emit();
+          },
+          handleErr(`stores/${storeId}/debts`, OperationType.LIST)
+        )
+      );
+    }
+
+    // Dữ liệu tài chính/nhạy cảm CHỈ đồng bộ cho Chủ quán (được bảo vệ bởi Firebase Auth + Firestore Rules)
+    if (isOwnerLike) {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'stores', storeId, 'ingredients'),
+          (s) => {
+            ingredients = s.docs.map((d) => d.data() as Ingredient);
+            emit();
+          },
+          handleErr(`stores/${storeId}/ingredients`, OperationType.LIST)
+        ),
+        onSnapshot(
+          collection(db, 'stores', storeId, 'shifts'),
+          (s) => {
+            shifts = s.docs.map((d) => d.data() as CashShift);
+            emit();
+          },
+          handleErr(`stores/${storeId}/shifts`, OperationType.LIST)
+        ),
+        onSnapshot(
+          collection(db, 'stores', storeId, 'suppliers'),
+          (s) => {
+            suppliers = s.docs.map((d) => d.data() as Supplier);
+            emit();
+          },
+          handleErr(`stores/${storeId}/suppliers`, OperationType.LIST)
+        ),
+        onSnapshot(
+          collection(db, 'stores', storeId, 'purchase_orders'),
+          (s) => {
+            purchaseOrders = s.docs.map((d) => d.data() as PurchaseOrder);
+            emit();
+          },
+          handleErr(`stores/${storeId}/purchase_orders`, OperationType.LIST)
+        ),
+        onSnapshot(
+          query(collection(db, 'stores', storeId, 'stock_movements'), orderBy('createdAt', 'desc'), limit(300)),
+          (s) => {
+            stockMovements = s.docs.map((d) => d.data() as StockMovement);
+            emit();
+          },
+          handleErr(`stores/${storeId}/stock_movements`, OperationType.LIST)
+        ),
+        onSnapshot(
+          collection(db, 'stores', storeId, 'staff'),
+          (s) => {
+            staff = s.docs.map((d) => {
+              const raw = d.data() as StaffMember;
+              return { ...raw, role: normalizeStaffRole(raw.role) };
+            });
+            emit();
+          },
+          handleErr(`stores/${storeId}/staff`, OperationType.LIST)
+        ),
+        onSnapshot(
+          query(collection(db, 'stores', storeId, 'audit_logs'), orderBy('createdAt', 'desc'), limit(200)),
+          (s) => {
+            auditLogs = s.docs.map((d) => d.data() as AuditLog);
+            emit();
+          },
+          handleErr(`stores/${storeId}/audit_logs`, OperationType.LIST)
+        )
+      );
+    }
+
+    return () => {
+      disposed = true;
+      if (emitTimer !== null) {
+        clearTimeout(emitTimer);
+        emitTimer = null;
+      }
+      unsubs.forEach((u) => u());
+    };
+  }
+
+  async updateStoreProfile(
+    storeId: string,
+    patch: Partial<
+      Pick<
+        StoreProfile,
+        | 'name'
+        | 'address'
+        | 'phone'
+        | 'receiptFooter'
+        | 'logoBase64'
+        | 'quickReplies'
+        | 'bank'
+        | 'channelCommissions'
+        | 'loyaltyConfig'
+      >
+    >
+  ): Promise<void> {
+    const { db } = this.ensureInit();
+    try {
+      const storeRef = doc(db, 'stores', storeId);
+      const cleanPatch = Object.fromEntries(
+        Object.entries(patch).filter(([, v]) => v !== undefined)
+      );
+      await updateDoc(storeRef, cleanPatch);
+      if (patch.name) {
+        const snap = await getDoc(storeRef);
+        const store = snap.data() as StoreProfile | undefined;
+        if (store?.storeCode) {
+          await updateDoc(doc(db, 'store_codes', store.storeCode), { storeName: patch.name }).catch(() => {});
+        }
+      }
+    } catch (err) {
+      this.handleFirestoreError(err, OperationType.UPDATE, `stores/${storeId}`);
+    }
+  }
+
+  async saveTable(storeId: string, table: Omit<DiningTable, 'status' | 'activeOrderId' | 'openedAt'> & Partial<DiningTable>): Promise<void> {
+    const { db } = this.ensureInit();
+    const id = table.id || generateId('tbl');
+    try {
+      await setDoc(
+        doc(db, 'stores', storeId, 'tables', id),
+        {
+          id,
+          name: table.name,
+          zone: table.zone,
+          seats: table.seats,
+          status: table.status || 'available',
+          activeOrderId: table.activeOrderId ?? null,
+          openedAt: table.openedAt ?? null,
+        } satisfies DiningTable,
+        { merge: true }
+      );
+    } catch (err) {
+      this.handleFirestoreError(err, OperationType.WRITE, `stores/${storeId}/tables/${id}`);
+    }
+  }
+
+  async deleteTable(storeId: string, tableId: string): Promise<void> {
+    const { db } = this.ensureInit();
+    const ref = doc(db, 'stores', storeId, 'tables', tableId);
+    const snap = await getDoc(ref);
+    const table = snap.data() as DiningTable | undefined;
+    if (table?.activeOrderId) {
+      throw new Error('Không thể xóa bàn đang có khách phục vụ.');
+    }
+    try {
+      await deleteDoc(ref);
+    } catch (err) {
+      this.handleFirestoreError(err, OperationType.DELETE, `stores/${storeId}/tables/${tableId}`);
+    }
+  }
+
+  async addOrderItem(storeId: string, payload: AddOrderItemPayload): Promise<{ order: Order; item: OrderItem }> {
+    const { db } = this.ensureInit();
+    const tableRef = doc(db, 'stores', storeId, 'tables', payload.tableId);
+    const itemId = generateId('item');
+    const itemRef = doc(db, 'stores', storeId, 'order_items', itemId);
+
+    return runTransaction(db, async (tx) => {
+      const tableSnap = await tx.get(tableRef);
+      if (!tableSnap.exists()) throw new Error('Không tìm thấy bàn.');
+      const table = tableSnap.data() as DiningTable;
+      const now = Date.now();
+
+      let order: Order | null = null;
+      let orderRef;
+
+      if (table.activeOrderId) {
+        const candidateRef = doc(db, 'stores', storeId, 'orders', table.activeOrderId);
+        const orderSnap = await tx.get(candidateRef);
+        if (orderSnap.exists()) {
+          const existingOrd = orderSnap.data() as Order;
+          if (existingOrd.status === 'open' || existingOrd.status === 'waiting_payment') {
+            orderRef = candidateRef;
+            order = existingOrd;
+          }
+        }
+      }
+
+      if (!order || !orderRef) {
+        const orderId = generateId('ord');
+        orderRef = doc(db, 'stores', storeId, 'orders', orderId);
+        const defaultChannel: SalesChannel =
+          payload.channel || (table.zone === 'Mang về' ? 'takeaway' : 'dine_in');
+        order = {
+          id: orderId,
+          orderCode: generateOrderCode(),
+          tableId: table.id,
+          tableName: table.name,
+          channel: defaultChannel,
+          platformFeePercent: 0,
+          platformFeeAmount: 0,
+          status: 'open',
+          subtotal: 0,
+          discountType: 'percent',
+          discountValue: 0,
+          discountAmount: 0,
+          vatPercent: 0,
+          vatAmount: 0,
+          totalAmount: 0,
+          totalCogs: 0,
+          paymentMethod: null,
+          cashPaid: 0,
+          transferPaid: 0,
+          changeGiven: 0,
+          createdByName: payload.actor.name,
+          createdAt: now,
+          paidAt: null,
+        };
+        tx.update(tableRef, {
+          activeOrderId: orderId,
+          status: 'serving',
+          openedAt: now,
+        });
+      }
+
+      const itemRaw: OrderItem = {
+        id: itemId,
+        orderId: order.id,
+        tableId: table.id,
+        tableName: table.name,
+        menuItemId: payload.menuItem.id,
+        menuItemName: payload.menuItem.name,
+        unit: payload.menuItem.unit || (payload.menuItem.isDrink ? 'Ly' : 'Phần'),
+        quantity: payload.quantity,
+        basePrice: payload.menuItem.price,
+        originalPrice:
+          payload.menuItem.originalPrice && payload.menuItem.originalPrice > payload.menuItem.price
+            ? payload.menuItem.originalPrice
+            : undefined,
+        unitPrice: payload.unitPrice,
+        unitCogs: payload.unitCogs,
+        size: payload.size,
+        sugar: payload.sugar,
+        ice: payload.ice,
+        toppings: payload.toppings,
+        note: payload.note.trim(),
+        status: 'active',
+        orderedByName: payload.actor.name,
+        orderedByRole: payload.actor.role,
+        orderedAt: now,
+        updatedAt: now,
+      };
+      const item = Object.fromEntries(
+        Object.entries(itemRaw).filter(([, v]) => v !== undefined)
+      ) as OrderItem;
+
+      const addedSubtotal = item.unitPrice * item.quantity;
+      const addedCogs = item.unitCogs * item.quantity;
+      order.subtotal += addedSubtotal;
+      order.totalCogs += addedCogs;
+      order.totalAmount = Math.max(0, order.subtotal - order.discountAmount) + order.vatAmount;
+
+      tx.set(orderRef, order);
+      tx.set(itemRef, item);
+
+      return { order, item };
+    });
+  }
+
+  async updateOrderItemQuantity(storeId: string, orderItemId: string, newQuantity: number): Promise<void> {
+    const { db } = this.ensureInit();
+    const qty = Math.max(1, Math.round(newQuantity));
+    const itemRef = doc(db, 'stores', storeId, 'order_items', orderItemId);
+    const snap = await getDoc(itemRef);
+    if (!snap.exists()) return;
+    const item = snap.data() as OrderItem;
+    if (isItemCancelled(item)) return;
+    const diff = qty - item.quantity;
+    if (diff === 0) return;
+
+    const orderRef = doc(db, 'stores', storeId, 'orders', item.orderId);
+    await runTransaction(db, async (tx) => {
+      const oSnap = await tx.get(orderRef);
+      tx.update(itemRef, { quantity: qty, updatedAt: Date.now() });
+      if (oSnap.exists()) {
+        const order = oSnap.data() as Order;
+        const nextSub = Math.max(0, order.subtotal + diff * item.unitPrice);
+        const nextCogs = Math.max(0, order.totalCogs + diff * item.unitCogs);
+        tx.update(orderRef, {
+          subtotal: nextSub,
+          totalCogs: nextCogs,
+          totalAmount: Math.max(0, nextSub - order.discountAmount) + order.vatAmount,
+        });
+      }
+    });
+  }
+
+  async cancelOrderItem(
+    storeId: string,
+    orderItemId: string,
+    actor: AuthSession,
+    reason?: string
+  ): Promise<void> {
+    const { db } = this.ensureInit();
+    const itemRef = doc(db, 'stores', storeId, 'order_items', orderItemId);
+    const snap = await getDoc(itemRef);
+    if (!snap.exists()) return;
+    const item = snap.data() as OrderItem;
+    if (isItemCancelled(item)) return;
+
+    const orderRef = doc(db, 'stores', storeId, 'orders', item.orderId);
+    const now = Date.now();
+    await runTransaction(db, async (tx) => {
+      const oSnap = await tx.get(orderRef);
+      tx.update(itemRef, { status: 'cancelled', kdsStatus: 'cancelled', updatedAt: now });
+      if (oSnap.exists()) {
+        const order = oSnap.data() as Order;
+        const nextSub = Math.max(0, order.subtotal - item.unitPrice * item.quantity);
+        const nextCogs = Math.max(0, order.totalCogs - item.unitCogs * item.quantity);
+        tx.update(orderRef, {
+          subtotal: nextSub,
+          totalCogs: nextCogs,
+          totalAmount: Math.max(0, nextSub - order.discountAmount) + order.vatAmount,
+        });
+      }
+    });
+
+    const logId = generateId('log');
+    await setDoc(doc(db, 'stores', storeId, 'audit_logs', logId), {
+      id: logId,
+      action: 'cancel_item',
+      actorName: actor.name,
+      actorRole: actor.role,
+      details: `Hủy ${item.quantity}x ${item.menuItemName} tại ${item.tableName}${reason ? ` — Lý do: ${reason}` : ''}`,
+      amountImpact: -(item.unitPrice * item.quantity),
+      createdAt: now,
+    } satisfies AuditLog).catch(() => {});
+  }
+
+  async updateOrderChannel(
+    storeId: string,
+    orderId: string,
+    channel: SalesChannel,
+    platformFeePercent: number
+  ): Promise<void> {
+    const { db } = this.ensureInit();
+    const ref = doc(db, 'stores', storeId, 'orders', orderId);
+    const [snap, itemsSnap, menuSnap] = await Promise.all([
+      getDoc(ref),
+      getDocs(query(collection(db, 'stores', storeId, 'order_items'), where('orderId', '==', orderId))),
+      getDocs(collection(db, 'stores', storeId, 'menu_items')),
+    ]);
+    if (!snap.exists()) return;
+    const order = snap.data() as Order;
+    const menuMap = new Map(menuSnap.docs.map((d) => [d.id, d.data() as MenuItem]));
+    const now = Date.now();
+    const batch = writeBatch(db);
+    const updatedItems: OrderItem[] = [];
+
+    for (const d of itemsSnap.docs) {
+      const it = d.data() as OrderItem;
+      if (isItemCancelled(it)) {
+        updatedItems.push(it);
+        continue;
+      }
+      const menuItem = menuMap.get(it.menuItemId);
+      if (menuItem) {
+        const nextBase = resolveMenuItemPriceForChannel(menuItem, channel);
+        const nextUnit = computeItemUnitPrice(nextBase, it.size, menuItem.isDrink, it.toppings || []);
+        if (nextBase !== it.basePrice || nextUnit !== it.unitPrice) {
+          batch.update(d.ref, {
+            basePrice: nextBase,
+            unitPrice: nextUnit,
+            updatedAt: now,
+          });
+          updatedItems.push({ ...it, basePrice: nextBase, unitPrice: nextUnit, updatedAt: now });
+          continue;
+        }
+      }
+      updatedItems.push(it);
+    }
+
+    const totals = computeOrderTotals({
+      items: updatedItems,
+      discountType: order.discountType,
+      discountValue: order.discountValue,
+      vatPercent: order.vatPercent,
+      pointsDiscount: order.pointsDiscount || 0,
+      platformFeePercent,
+    });
+
+    batch.update(ref, {
+      channel,
+      platformFeePercent,
+      platformFeeAmount: totals.platformFeeAmount,
+      subtotal: totals.subtotal,
+      discountAmount: totals.discountAmount,
+      vatAmount: totals.vatAmount,
+      totalAmount: totals.totalAmount,
+      totalCogs: totals.totalCogs,
+    });
+    await batch.commit();
+  }
+
+  async setTableWaitingPayment(storeId: string, tableId: string, orderId: string, status: TableStatus): Promise<void> {
+    const { db } = this.ensureInit();
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'stores', storeId, 'tables', tableId), { status });
+    batch.update(doc(db, 'stores', storeId, 'orders', orderId), {
+      status: status === 'waiting_payment' ? 'waiting_payment' : 'open',
+    });
+    await batch.commit();
+  }
+
+  async transferTable(storeId: string, fromTableId: string, toTableId: string, actor: AuthSession): Promise<void> {
+    const { db } = this.ensureInit();
+    const fromSnap = await getDoc(doc(db, 'stores', storeId, 'tables', fromTableId));
+    const toSnap = await getDoc(doc(db, 'stores', storeId, 'tables', toTableId));
+    if (!fromSnap.exists() || !toSnap.exists()) throw new Error('Không tìm thấy bàn.');
+    const from = fromSnap.data() as DiningTable;
+    const to = toSnap.data() as DiningTable;
+    if (!from.activeOrderId || to.activeOrderId) throw new Error('Không thể chuyển sang bàn đang có khách.');
+
+    const itemsSnap = await getDocs(
+      query(collection(db, 'stores', storeId, 'order_items'), where('orderId', '==', from.activeOrderId))
+    );
+
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'stores', storeId, 'orders', from.activeOrderId), { tableId: to.id, tableName: to.name });
+    itemsSnap.docs.forEach((d) => batch.update(d.ref, { tableId: to.id, tableName: to.name }));
+    batch.update(doc(db, 'stores', storeId, 'tables', to.id), {
+      activeOrderId: from.activeOrderId,
+      status: from.status,
+      openedAt: from.openedAt,
+    });
+    batch.update(doc(db, 'stores', storeId, 'tables', from.id), {
+      activeOrderId: null,
+      status: 'available',
+      openedAt: null,
+    });
+    const logId = generateId('log');
+    batch.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+      id: logId,
+      action: 'table_transfer',
+      actorName: actor.name,
+      actorRole: actor.role,
+      details: `Chuyển đơn từ ${from.name} sang ${to.name}`,
+      amountImpact: 0,
+      createdAt: Date.now(),
+    } satisfies AuditLog);
+    await batch.commit();
+  }
+
+  async mergeTables(storeId: string, sourceTableId: string, targetTableId: string, actor: AuthSession): Promise<void> {
+    const { db } = this.ensureInit();
+    const srcSnap = await getDoc(doc(db, 'stores', storeId, 'tables', sourceTableId));
+    const dstSnap = await getDoc(doc(db, 'stores', storeId, 'tables', targetTableId));
+    const src = srcSnap.data() as DiningTable;
+    const dst = dstSnap.data() as DiningTable;
+    if (!src?.activeOrderId || !dst?.activeOrderId) throw new Error('Cả 2 bàn đều cần có đơn đang phục vụ.');
+
+    const itemsSnap = await getDocs(
+      query(collection(db, 'stores', storeId, 'order_items'), where('orderId', '==', src.activeOrderId))
+    );
+
+    const batch = writeBatch(db);
+    itemsSnap.docs.forEach((d) =>
+      batch.update(d.ref, { orderId: dst.activeOrderId, tableId: dst.id, tableName: dst.name })
+    );
+    batch.update(doc(db, 'stores', storeId, 'orders', src.activeOrderId), { status: 'cancelled' });
+    batch.update(doc(db, 'stores', storeId, 'tables', src.id), {
+      activeOrderId: null,
+      status: 'available',
+      openedAt: null,
+    });
+    const logId = generateId('log');
+    batch.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+      id: logId,
+      action: 'table_merge',
+      actorName: actor.name,
+      actorRole: actor.role,
+      details: `Gộp bàn ${src.name} vào ${dst.name}`,
+      amountImpact: 0,
+      createdAt: Date.now(),
+    } satisfies AuditLog);
+    await batch.commit();
+  }
+
+  async checkoutOrder(storeId: string, payload: CheckoutOrderPayload): Promise<Order> {
+    const { auth, db } = this.ensureInit();
+    const isOwnerSignedIn = Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+
+    const orderRef = doc(db, 'stores', storeId, 'orders', payload.orderId);
+    const [orderDocSnap, storeSnap, itemsSnap, menuSnap] = await Promise.all([
+      getDoc(orderRef),
+      getDoc(doc(db, 'stores', storeId)),
+      getDocs(query(collection(db, 'stores', storeId, 'order_items'), where('orderId', '==', payload.orderId))),
+      getDocs(collection(db, 'stores', storeId, 'menu_items')),
+    ]);
+
+    if (!orderDocSnap.exists()) throw new Error('Không tìm thấy đơn hàng.');
+    const existingOrder = orderDocSnap.data() as Order;
+    const storeProfile = storeSnap.data() as StoreProfile | undefined;
+    const loyaltyCfg = resolveLoyaltyConfig(storeProfile?.loyaltyConfig);
+
+    const items = itemsSnap.docs.map((d) => d.data() as OrderItem);
+    const menuItems = menuSnap.docs.map((d) => d.data() as MenuItem);
+    const totals = computeOrderTotals({
+      items,
+      discountType: payload.discountType,
+      discountValue: payload.discountValue,
+      vatPercent: payload.vatPercent,
+      pointsDiscount: payload.pointsDiscount || 0,
+      platformFeePercent: payload.platformFeePercent,
+    });
+
+    const now = Date.now();
+    const normCustPhone = normalizePhone(payload.customerPhone || '');
+    const pointsEarned = normCustPhone ? computeLoyaltyPointsEarned(totals.totalAmount, loyaltyCfg) : 0;
+    const pointsRedeemed = Math.max(0, Math.round(payload.pointsRedeemed || 0));
+
+    let debtId: string | undefined;
+    if (payload.paymentMethod === 'debt') {
+      if (!payload.customerName?.trim() || !normCustPhone) {
+        throw new Error('Vui lòng nhập Tên khách hàng và Số điện thoại để ghi nợ.');
+      }
+      debtId = generateId('debt');
+    }
+
+    // Atomic checkout transaction prevents double-payment when 2 cashiers click Pay simultaneously
+    const tableRef = doc(db, 'stores', storeId, 'tables', payload.tableId);
+    const cleanOrder = await runTransaction(db, async (tx) => {
+      const liveOrderSnap = await tx.get(orderRef);
+      if (!liveOrderSnap.exists()) throw new Error('Không tìm thấy đơn hàng.');
+      const liveOrder = liveOrderSnap.data() as Order;
+      if (liveOrder.status === 'paid') {
+        throw new Error('Hóa đơn này đã được thanh toán trên một thiết bị khác.');
+      }
+      if (liveOrder.status === 'cancelled') {
+        throw new Error('Hóa đơn này đã bị hủy trên một thiết bị khác.');
+      }
+
+      const nextOrder: Order = {
+        ...liveOrder,
+        channel: payload.channel,
+        platformFeePercent: payload.platformFeePercent,
+        platformFeeAmount: totals.platformFeeAmount,
+        subtotal: totals.subtotal,
+        discountType: payload.discountType,
+        discountValue: payload.discountValue,
+        discountAmount: totals.discountAmount,
+        promotionCode: payload.promotionCode || undefined,
+        promotionName: payload.promotionName || undefined,
+        pointsRedeemed: pointsRedeemed || undefined,
+        pointsDiscount: totals.pointsDiscount || undefined,
+        pointsEarned: pointsEarned || undefined,
+        customerId: payload.customerId || normCustPhone || undefined,
+        customerPhone: normCustPhone || undefined,
+        customerName: payload.customerName?.trim() || undefined,
+        orderNote: payload.orderNote?.trim() || undefined,
+        orderType: liveOrder.orderType || 'pos',
+        debtId,
+        vatPercent: payload.vatPercent,
+        vatAmount: totals.vatAmount,
+        totalAmount: totals.totalAmount,
+        totalCogs: totals.totalCogs,
+        paymentMethod: payload.paymentMethod,
+        cashPaid: payload.paymentMethod === 'debt' ? 0 : payload.cashPaid,
+        transferPaid: payload.paymentMethod === 'debt' ? 0 : payload.transferPaid,
+        changeGiven: payload.paymentMethod === 'debt' ? 0 : payload.changeGiven,
+        status: 'paid',
+        paidByName: payload.actor.name,
+        paidAt: now,
+      };
+      const cleaned = Object.fromEntries(
+        Object.entries(nextOrder).filter(([, v]) => v !== undefined)
+      ) as unknown as Order;
+
+      tx.set(orderRef, cleaned);
+      tx.update(tableRef, {
+        status: 'available',
+        activeOrderId: null,
+        openedAt: null,
+      });
+      return cleaned;
+    });
+
+    // Secondary financial/CRM/stock effects batched with atomic increments where shared
+    const batch = writeBatch(db);
+
+    if (normCustPhone) {
+      const custRef = doc(db, 'stores', storeId, 'customers', normCustPhone);
+      const custSnap = await getDoc(custRef).catch(() => null);
+      if (custSnap?.exists()) {
+        const existingCust = custSnap.data() as CustomerProfile;
+        const netPointDelta = pointsEarned - Math.min(existingCust.points || 0, pointsRedeemed);
+        batch.update(custRef, {
+          name: payload.customerName?.trim() || existingCust.name,
+          points: Math.max(0, (existingCust.points || 0) + netPointDelta),
+          totalSpent: increment(totals.totalAmount),
+          visitCount: increment(1),
+          lastVisitAt: now,
+        });
+      } else {
+        const nextCustomerRaw: CustomerProfile = {
+          id: normCustPhone,
+          phone: normCustPhone,
+          name: payload.customerName?.trim() || `Khách ${normCustPhone.slice(-4)}`,
+          group: 'regular',
+          points: pointsEarned,
+          totalSpent: totals.totalAmount,
+          visitCount: 1,
+          lastVisitAt: now,
+          createdAt: now,
+        };
+        batch.set(custRef, nextCustomerRaw);
+      }
+    }
+
+    if (payload.paymentMethod === 'debt' && debtId) {
+      const debtDoc: CustomerDebt = {
+        id: debtId,
+        orderId: existingOrder.id,
+        orderCode: existingOrder.orderCode,
+        tableName: existingOrder.tableName,
+        customerName: payload.customerName!.trim(),
+        customerPhone: normCustPhone,
+        note: (payload.debtNote || '').trim(),
+        amount: totals.totalAmount,
+        paidAmount: 0,
+        status: 'unpaid',
+        payments: [],
+        createdByName: payload.actor.name,
+        createdAt: now,
+        settledAt: null,
+      };
+      batch.set(doc(db, 'stores', storeId, 'debts', debtId), debtDoc);
+
+      const logId = generateId('log');
+      batch.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+        id: logId,
+        action: 'debt_created',
+        actorName: payload.actor.name,
+        actorRole: payload.actor.role,
+        details: `Ghi nợ ${totals.totalAmount.toLocaleString('vi-VN')}đ cho ${debtDoc.customerName} (${normCustPhone}) — Đơn ${existingOrder.orderCode}`,
+        amountImpact: -totals.totalAmount,
+        createdAt: now,
+      } satisfies AuditLog);
+    }
+
+    if (isOwnerSignedIn) {
+      const [ingSnap, shiftSnap] = await Promise.all([
+        getDocs(collection(db, 'stores', storeId, 'ingredients')),
+        getDocs(query(collection(db, 'stores', storeId, 'shifts'), where('status', '==', 'open'))),
+      ]);
+
+      const deductions = computeStockDeductions(items, menuItems);
+      ingSnap.docs.forEach((d) => {
+        const ing = d.data() as Ingredient;
+        const used = deductions[ing.id];
+        if (used && used > 0) {
+          const roundedUsed = Math.round(used * 100) / 100;
+          const nextStock = Math.max(0, Math.round((ing.currentStock - roundedUsed) * 100) / 100);
+          batch.update(d.ref, { currentStock: nextStock });
+          const movId = generateId('mov');
+          batch.set(doc(db, 'stores', storeId, 'stock_movements', movId), {
+            id: movId,
+            ingredientId: ing.id,
+            ingredientName: ing.name,
+            baseUnit: ing.baseUnit,
+            type: 'sale',
+            deltaBaseQty: -roundedUsed,
+            previousStock: ing.currentStock,
+            newStock: nextStock,
+            unitCostAtTime: Math.round(computeIngredientUnitCost(ing) * 100) / 100,
+            referenceCode: existingOrder.orderCode,
+            note: `Xuất bán ${existingOrder.tableName}`,
+            actorName: payload.actor.name,
+            createdAt: now,
+          } satisfies StockMovement);
+        }
+      });
+
+      if (!shiftSnap.empty && payload.paymentMethod !== 'debt') {
+        const sDoc = shiftSnap.docs[0];
+        const netCash = Math.max(0, payload.cashPaid - payload.changeGiven);
+        batch.update(sDoc.ref, {
+          cashSales: increment(netCash),
+          transferSales: increment(payload.transferPaid),
+        });
+      }
+    }
+
+    const discountPct = totals.subtotal > 0 ? (totals.discountAmount / totals.subtotal) * 100 : 0;
+    if (discountPct >= 20 || totals.discountAmount >= 50000) {
+      const logId = generateId('log');
+      batch.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+        id: logId,
+        action: 'high_discount',
+        actorName: payload.actor.name,
+        actorRole: payload.actor.role,
+        details: `Áp giảm giá cao (${Math.round(discountPct)}%) cho đơn ${existingOrder.orderCode}`,
+        amountImpact: -totals.discountAmount,
+        createdAt: now,
+      } satisfies AuditLog);
+    }
+
+    await batch.commit();
+    return cleanOrder;
+  }
+
+  async deleteOrder(storeId: string, orderId: string, tableId: string, actor: AuthSession, reason: string): Promise<void> {
+    const { db } = this.ensureInit();
+    const orderSnap = await getDoc(doc(db, 'stores', storeId, 'orders', orderId));
+    const order = orderSnap.data() as Order | undefined;
+    const itemsSnap = await getDocs(
+      query(collection(db, 'stores', storeId, 'order_items'), where('orderId', '==', orderId))
+    );
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'stores', storeId, 'orders', orderId), { status: 'cancelled' });
+    itemsSnap.docs.forEach((d) =>
+      batch.update(d.ref, { status: 'cancelled', kdsStatus: 'cancelled', updatedAt: Date.now() })
+    );
+    batch.update(doc(db, 'stores', storeId, 'tables', tableId), {
+      activeOrderId: null,
+      status: 'available',
+      openedAt: null,
+    });
+    const logId = generateId('log');
+    batch.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+      id: logId,
+      action: 'delete_order',
+      actorName: actor.name,
+      actorRole: actor.role,
+      details: `Hủy hóa đơn ${order?.orderCode || ''}${reason ? ` — Lý do: ${reason}` : ''}`,
+      amountImpact: -(order?.totalAmount || 0),
+      createdAt: Date.now(),
+    } satisfies AuditLog);
+    await batch.commit();
+  }
+
+  async createOnlineOrder(
+    storeId: string,
+    payload: CreateOnlineOrderPayload
+  ): Promise<{ order: Order; items: OrderItem[] }> {
+    const { db } = this.ensureInit();
+    if (payload.items.length === 0) {
+      throw new Error('Đơn hàng Online cần có ít nhất 1 sản phẩm.');
+    }
+
+    const now = Date.now();
+    const orderId = generateId('ord');
+    const orderCode = generateOrderCode();
+    const normPhone = normalizePhone(payload.customerPhone || '');
+    const subtotal = payload.items.reduce((s, it) => s + Math.round(it.unitPrice) * it.quantity, 0);
+    const totalCogs = payload.items.reduce((s, it) => s + Math.round(it.unitCogs) * it.quantity, 0);
+    const discountAmount = Math.min(subtotal, Math.max(0, Math.round(payload.discountAmount || 0)));
+    const shippingFee = Math.max(0, Math.round(payload.shippingFee || 0));
+    const totalAmount = Math.max(0, subtotal - discountAmount + shippingFee);
+
+    const channelLabelMap: Record<string, string> = {
+      facebook: 'Online · Facebook',
+      zalo: 'Online · Zalo',
+      instagram: 'Online · Instagram',
+      grab_shopee: 'Online · Grab/Shopee',
+      self_delivery: 'Online · Tự giao',
+    };
+
+    const orderRaw: Order = {
+      id: orderId,
+      orderCode,
+      tableId: 'online_channel',
+      tableName: channelLabelMap[payload.onlineChannel] || 'Đơn Online',
+      channel: 'takeaway',
+      platformFeePercent: 0,
+      platformFeeAmount: 0,
+      status: 'open',
+      subtotal,
+      discountType: 'amount',
+      discountValue: discountAmount,
+      discountAmount,
+      customerId: normPhone || undefined,
+      customerPhone: normPhone || undefined,
+      customerName: payload.customerName.trim() || 'Khách lẻ',
+      orderNote: payload.orderNote.trim() || undefined,
+      orderType: 'online',
+      delivery: {
+        onlineChannel: payload.onlineChannel,
+        carrier: payload.carrier,
+        shippingFee,
+        trackingCode: payload.trackingCode.trim(),
+        address: payload.address.trim(),
+        deliveryStatus: 'pending',
+        codAmount: totalAmount,
+        rawMessage: payload.rawMessage?.trim() || undefined,
+      },
+      vatPercent: 0,
+      vatAmount: 0,
+      totalAmount,
+      totalCogs,
+      paymentMethod: 'cash',
+      cashPaid: 0,
+      transferPaid: 0,
+      changeGiven: 0,
+      createdByName: payload.actor.name,
+      createdAt: now,
+      paidAt: null,
+    };
+
+    const cleanDelivery = Object.fromEntries(
+      Object.entries(orderRaw.delivery!).filter(([, v]) => v !== undefined)
+    );
+    const cleanOrder = Object.fromEntries(
+      Object.entries({ ...orderRaw, delivery: cleanDelivery }).filter(([, v]) => v !== undefined)
+    ) as unknown as Order;
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'stores', storeId, 'orders', orderId), cleanOrder);
+
+    const createdItems: OrderItem[] = [];
+    for (const line of payload.items) {
+      const itemId = generateId('item');
+      const itemRaw: OrderItem = {
+        id: itemId,
+        orderId,
+        tableId: 'online_channel',
+        tableName: cleanOrder.tableName,
+        menuItemId: line.menuItem.id,
+        menuItemName: line.menuItem.name,
+        unit: line.menuItem.unit || (line.menuItem.isDrink ? 'Ly' : 'Phần'),
+        quantity: Math.max(1, Math.round(line.quantity)),
+        basePrice: line.menuItem.price,
+        originalPrice:
+          line.originalPrice && line.originalPrice > line.unitPrice ? line.originalPrice : undefined,
+        unitPrice: Math.round(line.unitPrice),
+        unitCogs: Math.round(line.unitCogs),
+        size: 'M',
+        sugar: '100%',
+        ice: '100%',
+        toppings: [],
+        note: (line.note || '').trim(),
+        status: 'active',
+        orderedByName: payload.actor.name,
+        orderedByRole: payload.actor.role,
+        orderedAt: now,
+        updatedAt: now,
+      };
+      const cleanItem = Object.fromEntries(
+        Object.entries(itemRaw).filter(([, v]) => v !== undefined)
+      ) as OrderItem;
+      createdItems.push(cleanItem);
+      batch.set(doc(db, 'stores', storeId, 'order_items', itemId), cleanItem);
+    }
+
+    if (normPhone && normPhone.length >= 6) {
+      const custRef = doc(db, 'stores', storeId, 'customers', normPhone);
+      const custSnap = await getDoc(custRef).catch(() => null);
+      const existingCust = custSnap?.exists() ? (custSnap.data() as CustomerProfile) : null;
+      const nextCustRaw: CustomerProfile = {
+        ...existingCust,
+        id: normPhone,
+        phone: normPhone,
+        name: payload.customerName.trim() || existingCust?.name || `Khách ${normPhone.slice(-4)}`,
+        address: payload.address.trim() || existingCust?.address,
+        group: existingCust?.group || 'regular',
+        points: existingCust?.points || 0,
+        totalSpent: existingCust?.totalSpent || 0,
+        visitCount: existingCust?.visitCount || 0,
+        lastVisitAt: now,
+        createdAt: existingCust?.createdAt || now,
+      };
+      const cleanCust = Object.fromEntries(
+        Object.entries(nextCustRaw).filter(([, v]) => v !== undefined)
+      );
+      batch.set(custRef, cleanCust);
+    }
+
+    await batch.commit();
+    return { order: cleanOrder, items: createdItems };
+  }
+
+  async updateOnlineOrderStatus(
+    storeId: string,
+    orderId: string,
+    deliveryStatus: OnlineDeliveryStatus,
+    actor: AuthSession,
+    updates?: { trackingCode?: string; carrier?: DeliveryCarrier; shippingFee?: number }
+  ): Promise<Order> {
+    const { auth, db } = this.ensureInit();
+    const isOwnerSignedIn = Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+    const orderRef = doc(db, 'stores', storeId, 'orders', orderId);
+    const [orderSnap, storeSnap, itemsSnap, menuSnap] = await Promise.all([
+      getDoc(orderRef),
+      getDoc(doc(db, 'stores', storeId)),
+      getDocs(query(collection(db, 'stores', storeId, 'order_items'), where('orderId', '==', orderId))),
+      getDocs(collection(db, 'stores', storeId, 'menu_items')),
+    ]);
+
+    if (!orderSnap.exists()) throw new Error('Không tìm thấy đơn Online.');
+    const existingOrder = orderSnap.data() as Order;
+    const prevDelivery = existingOrder.delivery || {
+      onlineChannel: 'self_delivery' as const,
+      carrier: 'Tự giao' as const,
+      shippingFee: 0,
+      trackingCode: '',
+      address: '',
+      deliveryStatus: 'pending' as const,
+      codAmount: existingOrder.totalAmount,
+    };
+
+    const nextShipping =
+      updates?.shippingFee !== undefined
+        ? Math.max(0, Math.round(updates.shippingFee))
+        : prevDelivery.shippingFee;
+    const nextTotal = Math.max(0, existingOrder.subtotal - existingOrder.discountAmount + nextShipping);
+    const now = Date.now();
+    const wasPaid = existingOrder.status === 'paid';
+    const becomingCompleted = deliveryStatus === 'completed' && !wasPaid;
+
+    const nextDelivery = Object.fromEntries(
+      Object.entries({
+        ...prevDelivery,
+        carrier: updates?.carrier ?? prevDelivery.carrier,
+        trackingCode: updates?.trackingCode !== undefined ? updates.trackingCode.trim() : prevDelivery.trackingCode,
+        shippingFee: nextShipping,
+        deliveryStatus,
+        codAmount: deliveryStatus === 'completed' || deliveryStatus === 'cancelled' ? 0 : nextTotal,
+      }).filter(([, v]) => v !== undefined)
+    );
+
+    const nextStatus: Order['status'] =
+      deliveryStatus === 'completed' ? 'paid' : deliveryStatus === 'cancelled' ? 'cancelled' : 'open';
+
+    const updatedOrderRaw: Order = {
+      ...existingOrder,
+      status: nextStatus,
+      totalAmount: nextTotal,
+      delivery: nextDelivery as unknown as Order['delivery'],
+      cashPaid: deliveryStatus === 'completed' ? nextTotal : existingOrder.cashPaid,
+      paidByName: deliveryStatus === 'completed' ? actor.name : existingOrder.paidByName,
+      paidAt: deliveryStatus === 'completed' ? existingOrder.paidAt || now : null,
+    };
+    const cleanOrder = Object.fromEntries(
+      Object.entries(updatedOrderRaw).filter(([, v]) => v !== undefined)
+    ) as unknown as Order;
+
+    const batch = writeBatch(db);
+    batch.set(orderRef, cleanOrder);
+
+    if (deliveryStatus === 'cancelled') {
+      itemsSnap.docs.forEach((d) =>
+        batch.update(d.ref, { status: 'cancelled', kdsStatus: 'cancelled', updatedAt: now })
+      );
+      const logId = generateId('log');
+      batch.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+        id: logId,
+        action: 'delete_order',
+        actorName: actor.name,
+        actorRole: actor.role,
+        details: `Hủy/Hoàn đơn Online ${existingOrder.orderCode} (${existingOrder.customerName || 'Khách lẻ'})`,
+        amountImpact: -nextTotal,
+        createdAt: now,
+      } satisfies AuditLog);
+    }
+
+    if (becomingCompleted) {
+      const storeProfile = storeSnap.data() as StoreProfile | undefined;
+      const loyaltyCfg = resolveLoyaltyConfig(storeProfile?.loyaltyConfig);
+      const normPhone = normalizePhone(existingOrder.customerPhone || '');
+      if (normPhone && normPhone.length >= 6) {
+        const custRef = doc(db, 'stores', storeId, 'customers', normPhone);
+        const custSnap = await getDoc(custRef).catch(() => null);
+        const existingCust = custSnap?.exists() ? (custSnap.data() as CustomerProfile) : null;
+        const ptsEarned = computeLoyaltyPointsEarned(nextTotal, loyaltyCfg);
+        const nextCustRaw: CustomerProfile = {
+          ...existingCust,
+          id: normPhone,
+          phone: normPhone,
+          name: existingOrder.customerName || existingCust?.name || `Khách ${normPhone.slice(-4)}`,
+          address: prevDelivery.address || existingCust?.address,
+          group: existingCust?.group || 'regular',
+          points: (existingCust?.points || 0) + ptsEarned,
+          totalSpent: (existingCust?.totalSpent || 0) + nextTotal,
+          visitCount: (existingCust?.visitCount || 0) + 1,
+          lastVisitAt: now,
+          createdAt: existingCust?.createdAt || now,
+        };
+        batch.set(
+          custRef,
+          Object.fromEntries(Object.entries(nextCustRaw).filter(([, v]) => v !== undefined))
+        );
+      }
+
+      if (isOwnerSignedIn) {
+        const items = itemsSnap.docs.map((d) => d.data() as OrderItem);
+        const menuItems = menuSnap.docs.map((d) => d.data() as MenuItem);
+        const [ingSnap, shiftSnap] = await Promise.all([
+          getDocs(collection(db, 'stores', storeId, 'ingredients')),
+          getDocs(query(collection(db, 'stores', storeId, 'shifts'), where('status', '==', 'open'))),
+        ]);
+        const deductions = computeStockDeductions(items, menuItems);
+        ingSnap.docs.forEach((d) => {
+          const ing = d.data() as Ingredient;
+          const used = deductions[ing.id];
+          if (used && used > 0) {
+            const nextStock = Math.max(0, Math.round((ing.currentStock - used) * 100) / 100);
+            batch.update(d.ref, { currentStock: nextStock });
+            const movId = generateId('mov');
+            batch.set(doc(db, 'stores', storeId, 'stock_movements', movId), {
+              id: movId,
+              ingredientId: ing.id,
+              ingredientName: ing.name,
+              baseUnit: ing.baseUnit,
+              type: 'sale',
+              deltaBaseQty: -Math.round(used * 100) / 100,
+              previousStock: ing.currentStock,
+              newStock: nextStock,
+              unitCostAtTime: Math.round(computeIngredientUnitCost(ing) * 100) / 100,
+              referenceCode: existingOrder.orderCode,
+              note: `Xuất bán Đơn Online (${existingOrder.customerName || 'Khách lẻ'})`,
+              actorName: actor.name,
+              createdAt: now,
+            } satisfies StockMovement);
+          }
+        });
+
+        if (!shiftSnap.empty) {
+          const sDoc = shiftSnap.docs[0];
+          const shift = sDoc.data() as CashShift;
+          batch.update(sDoc.ref, {
+            cashSales: shift.cashSales + nextTotal,
+          });
+        }
+      }
+    }
+
+    await batch.commit();
+    return cleanOrder;
+  }
+
+  async saveMenuItem(storeId: string, item: MenuItem): Promise<void> {
+    const { db } = this.ensureInit();
+    const id = item.id || generateId('menu');
+    const clean = Object.fromEntries(
+      Object.entries({ ...item, id }).filter(([, v]) => v !== undefined)
+    );
+    await setDoc(doc(db, 'stores', storeId, 'menu_items', id), clean);
+  }
+
+  async toggleMenuAvailability(storeId: string, itemId: string, available: boolean): Promise<void> {
+    const { db } = this.ensureInit();
+    await updateDoc(doc(db, 'stores', storeId, 'menu_items', itemId), { available });
+  }
+
+  async deleteMenuItem(storeId: string, itemId: string): Promise<void> {
+    const { db } = this.ensureInit();
+    await deleteDoc(doc(db, 'stores', storeId, 'menu_items', itemId));
+  }
+
+  async updateMenuRecipe(storeId: string, itemId: string, recipe: RecipeIngredient[]): Promise<void> {
+    const { db } = this.ensureInit();
+    await updateDoc(doc(db, 'stores', storeId, 'menu_items', itemId), { recipe });
+  }
+
+  async savePromotion(storeId: string, promo: Promotion): Promise<void> {
+    const { db } = this.ensureInit();
+    const id = promo.id || generateId('promo');
+    const normalized: Promotion = {
+      ...promo,
+      id,
+      code: promo.code.trim().toUpperCase().replace(/\s+/g, ''),
+      createdAt: promo.createdAt || Date.now(),
+    };
+    const clean = Object.fromEntries(
+      Object.entries(normalized).filter(([, v]) => v !== undefined)
+    );
+    await setDoc(doc(db, 'stores', storeId, 'promotions', id), clean);
+  }
+
+  async deletePromotion(storeId: string, promoId: string): Promise<void> {
+    const { db } = this.ensureInit();
+    await deleteDoc(doc(db, 'stores', storeId, 'promotions', promoId));
+  }
+
+  async saveCustomer(storeId: string, customer: CustomerProfile): Promise<void> {
+    const { db } = this.ensureInit();
+    const phone = normalizePhone(customer.phone);
+    if (!phone || phone.length < 6) throw new Error('Số điện thoại khách hàng cần tối thiểu 6 số.');
+    const clean = Object.fromEntries(
+      Object.entries({
+        ...customer,
+        id: phone,
+        phone,
+        name: customer.name.trim(),
+        points: Math.max(0, Math.round(customer.points || 0)),
+        totalSpent: Math.max(0, Math.round(customer.totalSpent || 0)),
+        visitCount: Math.max(0, Math.round(customer.visitCount || 0)),
+        createdAt: customer.createdAt || Date.now(),
+        lastVisitAt: customer.lastVisitAt || Date.now(),
+      }).filter(([, v]) => v !== undefined)
+    );
+    await setDoc(doc(db, 'stores', storeId, 'customers', phone), clean);
+  }
+
+  async deleteCustomer(storeId: string, customerId: string): Promise<void> {
+    const { db } = this.ensureInit();
+    await deleteDoc(doc(db, 'stores', storeId, 'customers', customerId));
+  }
+
+  async collectDebt(storeId: string, payload: CollectDebtPayload): Promise<CustomerDebt> {
+    const { auth, db } = this.ensureInit();
+    const isOwnerSignedIn = Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+    const ref = doc(db, 'stores', storeId, 'debts', payload.debtId);
+    const now = Date.now();
+
+    const { updated, payAmt } = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error('Không tìm thấy khoản công nợ.');
+      const debt = snap.data() as CustomerDebt;
+      const remaining = Math.max(0, debt.amount - debt.paidAmount);
+      const amountToPay = Math.min(remaining, Math.max(1, Math.round(payload.amount)));
+      if (amountToPay <= 0) throw new Error('Khoản nợ này đã được thanh toán đủ.');
+
+      const nextPaid = debt.paidAmount + amountToPay;
+      const nextStatus: 'unpaid' | 'paid' = nextPaid >= debt.amount ? 'paid' : 'unpaid';
+      const nextPayments = [
+        {
+          id: generateId('dpay'),
+          amount: amountToPay,
+          method: payload.method,
+          note: payload.note.trim(),
+          collectedByName: payload.actor.name,
+          collectedAt: now,
+        },
+        ...(debt.payments || []),
+      ];
+
+      const nextDebt: CustomerDebt = {
+        ...debt,
+        paidAmount: nextPaid,
+        status: nextStatus,
+        payments: nextPayments,
+        settledAt: nextStatus === 'paid' ? now : null,
+      };
+      tx.set(ref, nextDebt);
+      return { updated: nextDebt, payAmt: amountToPay };
+    });
+
+    const batch = writeBatch(db);
+    if (isOwnerSignedIn) {
+      const shiftSnap = await getDocs(
+        query(collection(db, 'stores', storeId, 'shifts'), where('status', '==', 'open'))
+      );
+      if (!shiftSnap.empty) {
+        const sDoc = shiftSnap.docs[0];
+        if (payload.method === 'cash') {
+          batch.update(sDoc.ref, { cashSales: increment(payAmt) });
+        } else {
+          batch.update(sDoc.ref, { transferSales: increment(payAmt) });
+        }
+      }
+    }
+
+    const logId = generateId('log');
+    batch.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+      id: logId,
+      action: 'debt_collected',
+      actorName: payload.actor.name,
+      actorRole: payload.actor.role,
+      details: `Thu nợ ${payAmt.toLocaleString('vi-VN')}đ (${payload.method === 'cash' ? 'Tiền mặt' : 'Chuyển khoản'}) từ ${updated.customerName} — Đơn ${updated.orderCode}`,
+      amountImpact: payAmt,
+      createdAt: now,
+    } satisfies AuditLog);
+
+    await batch.commit();
+    return updated;
+  }
+
+  async saveIngredient(storeId: string, ingredient: Ingredient): Promise<Ingredient> {
+    const { db } = this.ensureInit();
+    const id = ingredient.id || generateId('ing');
+    const clean = Object.fromEntries(
+      Object.entries({ ...ingredient, id }).filter(([, v]) => v !== undefined)
+    ) as unknown as Ingredient;
+    await setDoc(doc(db, 'stores', storeId, 'ingredients', id), clean);
+    return clean;
+  }
+
+  async bulkAddIngredients(
+    storeId: string,
+    items: Array<Omit<Ingredient, 'id' | 'history'>>
+  ): Promise<number> {
+    const { db } = this.ensureInit();
+    const existingSnap = await getDocs(collection(db, 'stores', storeId, 'ingredients'));
+    const existingDocs = existingSnap.docs.map((d) => d.data() as Ingredient);
+    const existingNames = new Set(existingDocs.map((i) => stripVietnameseAccents(i.name)));
+    const existingCodes = existingDocs.map((i) => i.code);
+
+    const batch = writeBatch(db);
+    let added = 0;
+    for (const item of items) {
+      const normName = stripVietnameseAccents(item.name);
+      if (existingNames.has(normName)) continue;
+      existingNames.add(normName);
+      const code = item.code || generateNextCode('NL', existingCodes, 2);
+      existingCodes.push(code);
+      const id = generateId('ing');
+      const docData: Ingredient = {
+        ...item,
+        id,
+        code,
+        history: [],
+      };
+      batch.set(doc(db, 'stores', storeId, 'ingredients', id), docData);
+      added++;
+    }
+    if (added > 0) {
+      await batch.commit();
+    }
+    return added;
+  }
+
+  async deleteIngredient(storeId: string, ingredientId: string): Promise<void> {
+    const { db } = this.ensureInit();
+    await deleteDoc(doc(db, 'stores', storeId, 'ingredients', ingredientId));
+  }
+
+  async importIngredientStock(
+    storeId: string,
+    ingredientId: string,
+    quantityPurchaseUnit: number,
+    importPrice: number,
+    note: string,
+    actorName: string
+  ): Promise<void> {
+    const { db } = this.ensureInit();
+    const ref = doc(db, 'stores', storeId, 'ingredients', ingredientId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const ing = snap.data() as Ingredient;
+    const addedBase = Math.round(quantityPurchaseUnit * ing.conversionRate * 100) / 100;
+    const newStock = Math.round((ing.currentStock + addedBase) * 100) / 100;
+    const now = Date.now();
+    const nextHistory = [
+      {
+        id: generateId('imp'),
+        quantityPurchaseUnit,
+        importPrice,
+        note: note.trim() || 'Nhập kho bổ sung',
+        createdAt: now,
+        actorName,
+      },
+      ...(ing.history || []).slice(0, 29),
+    ];
+
+    const batch = writeBatch(db);
+    batch.update(ref, {
+      currentStock: newStock,
+      lastImportPrice: importPrice,
+      history: nextHistory,
+    });
+    const movId = generateId('mov');
+    batch.set(doc(db, 'stores', storeId, 'stock_movements', movId), {
+      id: movId,
+      ingredientId: ing.id,
+      ingredientName: ing.name,
+      baseUnit: ing.baseUnit,
+      type: 'import',
+      deltaBaseQty: addedBase,
+      previousStock: ing.currentStock,
+      newStock,
+      unitCostAtTime: ing.conversionRate > 0 ? Math.round((importPrice / ing.conversionRate) * 100) / 100 : 0,
+      referenceCode: 'NHAP-NHANH',
+      note: note.trim() || 'Nhập kho nhanh',
+      actorName,
+      createdAt: now,
+    } satisfies StockMovement);
+    await batch.commit();
+  }
+
+  async adjustIngredientStock(storeId: string, payload: AdjustStockPayload): Promise<void> {
+    const { db } = this.ensureInit();
+    const ref = doc(db, 'stores', storeId, 'ingredients', payload.ingredientId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const ing = snap.data() as Ingredient;
+    const cleanNew = Math.max(0, Math.round(payload.newStock * 100) / 100);
+    const delta = Math.round((cleanNew - ing.currentStock) * 100) / 100;
+    const now = Date.now();
+    const unitCost = computeIngredientUnitCost(ing);
+
+    const batch = writeBatch(db);
+    batch.update(ref, { currentStock: cleanNew });
+    const movId = generateId('mov');
+    batch.set(doc(db, 'stores', storeId, 'stock_movements', movId), {
+      id: movId,
+      ingredientId: ing.id,
+      ingredientName: ing.name,
+      baseUnit: ing.baseUnit,
+      type: 'adjustment',
+      deltaBaseQty: delta,
+      previousStock: ing.currentStock,
+      newStock: cleanNew,
+      unitCostAtTime: Math.round(unitCost * 100) / 100,
+      referenceCode: 'KIEM-KE',
+      note: payload.reason.trim() || 'Kiểm kê / điều chỉnh tồn kho',
+      actorName: payload.actor.name,
+      createdAt: now,
+    } satisfies StockMovement);
+
+    const logId = generateId('log');
+    batch.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+      id: logId,
+      action: 'stock_adjustment',
+      actorName: payload.actor.name,
+      actorRole: payload.actor.role,
+      details: `Kiểm kê ${ing.name}: ${ing.currentStock} → ${cleanNew} ${ing.baseUnit} (${delta >= 0 ? '+' : ''}${delta} ${ing.baseUnit})${payload.reason ? ` — ${payload.reason}` : ''}`,
+      amountImpact: Math.round(delta * unitCost),
+      createdAt: now,
+    } satisfies AuditLog);
+    await batch.commit();
+  }
+
+  async saveSupplier(storeId: string, supplier: Supplier): Promise<void> {
+    const { db } = this.ensureInit();
+    const id = supplier.id || generateId('sup');
+    await setDoc(doc(db, 'stores', storeId, 'suppliers', id), {
+      ...supplier,
+      id,
+      createdAt: supplier.createdAt || Date.now(),
+    });
+  }
+
+  async deleteSupplier(storeId: string, supplierId: string): Promise<void> {
+    const { db } = this.ensureInit();
+    await deleteDoc(doc(db, 'stores', storeId, 'suppliers', supplierId));
+  }
+
+  async createPurchaseOrder(storeId: string, payload: CreatePurchaseOrderPayload): Promise<PurchaseOrder> {
+    const { db } = this.ensureInit();
+    if (payload.items.length === 0) {
+      throw new Error('Phiếu nhập hàng phải có ít nhất 1 nguyên vật liệu.');
+    }
+
+    const now = Date.now();
+    const id = generateId('po');
+    const code = generatePurchaseCode();
+    const totals = computePurchaseOrderTotals(payload.items, payload.discountAmount, payload.shippingFee);
+
+    const ingSnap = await getDocs(collection(db, 'stores', storeId, 'ingredients'));
+    const ingMap = new Map(ingSnap.docs.map((d) => [d.id, d]));
+
+    const shiftSnap = payload.deductFromOpenShift
+      ? await getDocs(query(collection(db, 'stores', storeId, 'shifts'), where('status', '==', 'open')))
+      : null;
+    const paidFromShift = Boolean(payload.paymentMethod === 'cash' && payload.deductFromOpenShift && shiftSnap && !shiftSnap.empty);
+
+    const po: PurchaseOrder = {
+      id,
+      code,
+      supplierId: payload.supplierId,
+      supplierName: payload.supplierName.trim() || 'Nhà cung cấp lẻ',
+      items: payload.items,
+      discountAmount: Math.max(0, Math.round(payload.discountAmount || 0)),
+      shippingFee: Math.max(0, Math.round(payload.shippingFee || 0)),
+      totalAmount: totals.totalAmount,
+      paymentMethod: payload.paymentMethod,
+      paidFromShift,
+      note: payload.note.trim(),
+      createdByName: payload.actor.name,
+      createdAt: now,
+    };
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'stores', storeId, 'purchase_orders', id), po);
+
+    for (const line of payload.items) {
+      const ingDoc = ingMap.get(line.ingredientId);
+      if (!ingDoc) continue;
+      const ing = ingDoc.data() as Ingredient;
+      const addedBase = Math.round(line.quantityPurchaseUnit * ing.conversionRate * 100) / 100;
+      const newStock = Math.round((ing.currentStock + addedBase) * 100) / 100;
+      const nextHistory = [
+        {
+          id: generateId('imp'),
+          quantityPurchaseUnit: line.quantityPurchaseUnit,
+          importPrice: line.unitPrice,
+          note: `${code} · ${po.supplierName}`,
+          createdAt: now,
+          actorName: payload.actor.name,
+        },
+        ...(ing.history || []).slice(0, 29),
+      ];
+      batch.update(ingDoc.ref, {
+        currentStock: newStock,
+        lastImportPrice: line.unitPrice,
+        history: nextHistory,
+      });
+
+      const movId = generateId('mov');
+      batch.set(doc(db, 'stores', storeId, 'stock_movements', movId), {
+        id: movId,
+        ingredientId: ing.id,
+        ingredientName: ing.name,
+        baseUnit: ing.baseUnit,
+        type: 'import',
+        deltaBaseQty: addedBase,
+        previousStock: ing.currentStock,
+        newStock,
+        unitCostAtTime: ing.conversionRate > 0 ? Math.round((line.unitPrice / ing.conversionRate) * 100) / 100 : 0,
+        referenceCode: code,
+        note: `Nhập từ ${po.supplierName}`,
+        actorName: payload.actor.name,
+        createdAt: now,
+      } satisfies StockMovement);
+    }
+
+    if (paidFromShift && shiftSnap && !shiftSnap.empty) {
+      const sDoc = shiftSnap.docs[0];
+      const shift = sDoc.data() as CashShift;
+      const nextVouchers: CashVoucher[] = [
+        {
+          id: generateId('vch'),
+          type: 'out',
+          amount: po.totalAmount,
+          reason: `Chi nhập hàng ${code} (${po.supplierName})`,
+          createdByName: payload.actor.name,
+          createdAt: now,
+        },
+        ...(shift.vouchers || []),
+      ];
+      batch.update(sDoc.ref, { vouchers: nextVouchers });
+    }
+
+    const logId = generateId('log');
+    batch.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+      id: logId,
+      action: 'purchase_order',
+      actorName: payload.actor.name,
+      actorRole: payload.actor.role,
+      details: `Lập phiếu nhập ${code} từ ${po.supplierName} (${payload.items.length} mặt hàng)`,
+      amountImpact: -po.totalAmount,
+      createdAt: now,
+    } satisfies AuditLog);
+
+    await batch.commit();
+    return po;
+  }
+
+  async saveStaff(storeId: string, member: StaffMember): Promise<void> {
+    const { db } = this.ensureInit();
+    const id = member.id || generateId('stf');
+    const normalized: StaffMember = {
+      ...member,
+      id,
+      role: normalizeStaffRole(member.role),
+      email: normalizeEmail(member.email),
+      phone: normalizePhone(member.phone),
+      createdAt: member.createdAt || Date.now(),
+    };
+    const scopedHash = hashStaffCredential(normalized.email, normalized.phone, storeId);
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'stores', storeId, 'staff', id), normalized);
+    batch.set(doc(db, 'staff_lookup', scopedHash), {
+      storeId,
+      staffId: id,
+      name: normalized.name,
+      role: normalized.role,
+      active: normalized.active,
+    });
+    await batch.commit();
+  }
+
+  async toggleStaffActive(storeId: string, staffId: string, active: boolean): Promise<void> {
+    const { db } = this.ensureInit();
+    const ref = doc(db, 'stores', storeId, 'staff', staffId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const member = snap.data() as StaffMember;
+    const scopedHash = hashStaffCredential(member.email, member.phone, storeId);
+    const legacyHash = hashStaffCredential(member.email, member.phone);
+    const batch = writeBatch(db);
+    batch.update(ref, { active });
+    batch.set(
+      doc(db, 'staff_lookup', scopedHash),
+      { storeId, staffId, name: member.name, role: normalizeStaffRole(member.role), active },
+      { merge: true }
+    );
+    // Cập nhật luôn khóa cũ nếu tồn tại để đảm bảo khóa tức thì
+    const legacySnap = await getDoc(doc(db, 'staff_lookup', legacyHash)).catch(() => null);
+    if (legacySnap?.exists() && legacySnap.data().storeId === storeId) {
+      batch.set(doc(db, 'staff_lookup', legacyHash), { active }, { merge: true });
+    }
+    await batch.commit();
+  }
+
+  async deleteStaff(storeId: string, staffId: string): Promise<void> {
+    const { db } = this.ensureInit();
+    const ref = doc(db, 'stores', storeId, 'staff', staffId);
+    const snap = await getDoc(ref);
+    const batch = writeBatch(db);
+    if (snap.exists()) {
+      const member = snap.data() as StaffMember;
+      batch.delete(doc(db, 'staff_lookup', hashStaffCredential(member.email, member.phone, storeId)));
+      const legacyHash = hashStaffCredential(member.email, member.phone);
+      const legacySnap = await getDoc(doc(db, 'staff_lookup', legacyHash)).catch(() => null);
+      if (legacySnap?.exists() && legacySnap.data().storeId === storeId) {
+        batch.delete(doc(db, 'staff_lookup', legacyHash));
+      }
+    }
+    batch.delete(ref);
+    await batch.commit();
+  }
+
+  async openShift(storeId: string, openingCash: number, actorName: string): Promise<CashShift> {
+    const { db } = this.ensureInit();
+    const id = generateId('shift');
+    const shift: CashShift = {
+      id,
+      openedByName: actorName,
+      openedAt: Date.now(),
+      openingCash: Math.max(0, Math.round(openingCash)),
+      cashSales: 0,
+      transferSales: 0,
+      vouchers: [],
+      status: 'open',
+    };
+    await setDoc(doc(db, 'stores', storeId, 'shifts', id), shift);
+    return shift;
+  }
+
+  async addCashVoucher(storeId: string, shiftId: string, voucher: Omit<CashVoucher, 'id' | 'createdAt'>): Promise<void> {
+    const { db } = this.ensureInit();
+    const ref = doc(db, 'stores', storeId, 'shifts', shiftId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const shift = snap.data() as CashShift;
+    const nextVouchers: CashVoucher[] = [
+      { ...voucher, id: generateId('vch'), amount: Math.max(0, Math.round(voucher.amount)), createdAt: Date.now() },
+      ...(shift.vouchers || []),
+    ];
+    await updateDoc(ref, { vouchers: nextVouchers });
+  }
+
+  async closeShift(
+    storeId: string,
+    shiftId: string,
+    actualCash: number,
+    note: string,
+    actor: AuthSession
+  ): Promise<CashShift> {
+    const { db } = this.ensureInit();
+    const ref = doc(db, 'stores', storeId, 'shifts', shiftId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) throw new Error('Không tìm thấy ca làm việc.');
+    const shift = snap.data() as CashShift;
+    const summary = computeShiftSummary(shift, actualCash);
+    const now = Date.now();
+    const closed: CashShift = {
+      ...shift,
+      status: 'closed',
+      closedByName: actor.name,
+      closedAt: now,
+      expectedCash: summary.expectedCash,
+      actualCash: Math.round(actualCash),
+      variance: summary.variance,
+      closeNote: note.trim(),
+    };
+
+    const batch = writeBatch(db);
+    batch.set(ref, closed);
+    if (summary.variance !== 0) {
+      const logId = generateId('log');
+      batch.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+        id: logId,
+        action: 'shift_variance',
+        actorName: actor.name,
+        actorRole: actor.role,
+        details: `Chốt ca ${summary.variance < 0 ? 'thiếu' : 'thừa'} quỹ ${Math.abs(summary.variance).toLocaleString('vi-VN')}đ`,
+        amountImpact: summary.variance,
+        createdAt: now,
+      } satisfies AuditLog);
+    }
+    await batch.commit();
+    return closed;
+  }
+
+  async addAuditLog(storeId: string, entry: Omit<AuditLog, 'id' | 'createdAt'>): Promise<void> {
+    const { db } = this.ensureInit();
+    const id = generateId('log');
+    await setDoc(doc(db, 'stores', storeId, 'audit_logs', id), { ...entry, id, createdAt: Date.now() });
+  }
+
+  async redeemLicenseKey(
+    storeId: string,
+    keyCode: string,
+    actor: AuthSession
+  ): Promise<{ expiresAt: number; planName: string }> {
+    const { db } = this.ensureInit();
+    const cleanCode = keyCode.trim().toUpperCase();
+    const keyRef = doc(db, 'license_keys', cleanCode);
+    const storeRef = doc(db, 'stores', storeId);
+
+    const result = await runTransaction(db, async (tx) => {
+      const [keySnap, storeSnap] = await Promise.all([tx.get(keyRef), tx.get(storeRef)]);
+      if (!keySnap.exists()) throw new Error('Mã License Key không tồn tại.');
+      if (!storeSnap.exists()) throw new Error('Không tìm thấy cửa hàng.');
+
+      const key = keySnap.data() as LicenseKey;
+      const store = storeSnap.data() as StoreProfile;
+
+      if (key.status === 'revoked') throw new Error('Mã License Key đã bị thu hồi.');
+      if (key.status !== 'unused') throw new Error('Mã License Key này đã được sử dụng.');
+
+      const now = Date.now();
+      const newExpiry = extendLicenseExpiry(store.licenseEndsAt, key.durationDays, now);
+      const plan = MASTER_PLANS.find((p) => p.id === key.planId);
+      const planName = `Master Business · ${plan?.name || key.planId}`;
+
+      tx.update(keyRef, {
+        status: 'active',
+        activatedByUid: actor.uid,
+        activatedByEmail: actor.email,
+        activatedStoreId: storeId,
+        activatedAt: now,
+        expiresAt: newExpiry,
+      });
+
+      tx.update(storeRef, {
+        licenseEndsAt: newExpiry,
+        planLabel: planName,
+      });
+
+      return { expiresAt: newExpiry, planName, storeCode: store.storeCode };
+    });
+
+    if (result.storeCode) {
+      await updateDoc(doc(db, 'store_codes', result.storeCode), {
+        licenseEndsAt: result.expiresAt,
+      }).catch(() => {});
+    }
+
+    return { expiresAt: result.expiresAt, planName: result.planName };
+  }
+
+  subscribeAdminData(onData: (data: AdminOverviewData) => void, onError?: (err: Error) => void): () => void {
+    const { auth, db } = this.ensureInit();
+    const currentUser = auth.currentUser;
+    if (!currentUser || !currentUser.emailVerified) {
+      onData({ keys: [], stores: [] });
+      return () => {};
+    }
+
+    let keys: LicenseKey[] = [];
+    let stores: StoreProfile[] = [];
+    const emit = () => {
+      onData({
+        keys: [...keys].sort((a, b) => b.createdAt - a.createdAt),
+        stores: [...stores].sort((a, b) => b.createdAt - a.createdAt),
+      });
+    };
+
+    const handleAdminErr = (path: string) => (err: Error) => {
+      try {
+        this.handleFirestoreError(err, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError?.(wrapped instanceof Error ? wrapped : err);
+      }
+    };
+
+    const u1 = onSnapshot(
+      collection(db, 'license_keys'),
+      (s) => {
+        keys = s.docs.map((d) => d.data() as LicenseKey);
+        emit();
+      },
+      handleAdminErr('license_keys')
+    );
+    const u2 = onSnapshot(
+      collection(db, 'stores'),
+      (s) => {
+        stores = s.docs.map((d) => d.data() as StoreProfile);
+        emit();
+      },
+      handleAdminErr('stores')
+    );
+
+    return () => {
+      u1();
+      u2();
+    };
+  }
+
+  async generateLicenseKeys(params: { planId: '1M' | '3M' | '6M' | '1Y'; quantity: number; note: string }): Promise<LicenseKey[]> {
+    const { auth, db } = this.ensureInit();
+    if (!auth.currentUser?.emailVerified) {
+      throw new Error('Vui lòng xác thực Email quản trị (bằng Google hoặc link xác thực Email) trước khi tạo Key.');
+    }
+    const plan = MASTER_PLANS.find((p) => p.id === params.planId);
+    if (!plan) throw new Error('Gói dịch vụ không hợp lệ.');
+
+    const count = Math.max(1, Math.min(20, Math.round(params.quantity)));
+    const batch = writeBatch(db);
+    const created: LicenseKey[] = [];
+    const now = Date.now();
+
+    for (let i = 0; i < count; i++) {
+      const code = generateLicenseKeyCode(plan.id);
+      const key: LicenseKey = {
+        code,
+        planId: plan.id,
+        durationDays: plan.durationDays,
+        priceVnd: plan.priceVnd,
+        status: 'unused',
+        note: params.note.trim(),
+        createdAt: now + i,
+      };
+      batch.set(doc(db, 'license_keys', code), key);
+      created.push(key);
+    }
+
+    await batch.commit();
+    return created;
+  }
+
+  async revokeLicenseKey(keyCode: string): Promise<void> {
+    const { auth, db } = this.ensureInit();
+    if (!auth.currentUser?.emailVerified) {
+      throw new Error('Vui lòng xác thực Email quản trị trước khi thu hồi Key.');
+    }
+    const keyRef = doc(db, 'license_keys', keyCode);
+    const snap = await getDoc(keyRef);
+    if (!snap.exists()) return;
+    const key = snap.data() as LicenseKey;
+
+    const revokedAt = Date.now() - 1000;
+    const batch = writeBatch(db);
+    batch.update(keyRef, { status: 'revoked' });
+
+    let storeCodeToSync: string | undefined;
+    if (key.activatedStoreId) {
+      const storeRef = doc(db, 'stores', key.activatedStoreId);
+      const storeSnap = await getDoc(storeRef);
+      if (storeSnap.exists()) {
+        storeCodeToSync = (storeSnap.data() as StoreProfile).storeCode;
+      }
+      batch.update(storeRef, {
+        licenseEndsAt: revokedAt,
+        planLabel: 'Key đã bị thu hồi',
+      });
+    }
+    await batch.commit();
+
+    if (storeCodeToSync) {
+      await updateDoc(doc(db, 'store_codes', storeCodeToSync), {
+        licenseEndsAt: revokedAt,
+      }).catch(() => {});
+    }
+  }
+
+  subscribeAnnouncements(
+    onData: (items: SystemAnnouncement[]) => void,
+    options?: { includeDrafts?: boolean },
+    onError?: (err: Error) => void
+  ): () => void {
+    const { db } = this.ensureInit();
+    const colRef = collection(db, 'system_announcements');
+    const q = options?.includeDrafts
+      ? query(colRef, limit(50))
+      : query(colRef, where('published', '==', true), limit(30));
+
+    return onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as SystemAnnouncement)
+          .sort((a, b) => {
+            if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+            return b.createdAt - a.createdAt;
+          });
+        onData(list);
+      },
+      (err) => {
+        onError?.(err);
+      }
+    );
+  }
+
+  async saveAnnouncement(
+    payload: Omit<SystemAnnouncement, 'id' | 'createdAt' | 'updatedAt'> & { id?: string; createdAt?: number }
+  ): Promise<SystemAnnouncement> {
+    const { auth, db } = this.ensureInit();
+    if (!auth.currentUser?.emailVerified) {
+      throw new Error('Vui lòng xác thực Email quản trị trước khi đăng thông báo hệ thống.');
+    }
+    const now = Date.now();
+    const id = payload.id?.trim() || generateId('ann');
+    const cleanVersion = payload.version.trim().slice(0, 32) || 'Thông báo';
+    const cleanTitle = payload.title.trim().slice(0, 160);
+    const cleanContent = payload.content.trim().slice(0, 2000);
+    if (!cleanTitle || !cleanContent) {
+      throw new Error('Vui lòng nhập đầy đủ Tiêu đề và Nội dung thông báo.');
+    }
+
+    const record: SystemAnnouncement = {
+      id,
+      version: cleanVersion,
+      title: cleanTitle,
+      content: cleanContent,
+      pinned: Boolean(payload.pinned),
+      published: Boolean(payload.published),
+      createdAt: payload.createdAt || now,
+      updatedAt: now,
+      createdByEmail: (auth.currentUser.email || SUPER_ADMIN_EMAIL).slice(0, 160),
+    };
+
+    await setDoc(doc(db, 'system_announcements', id), record);
+    return record;
+  }
+
+  async deleteAnnouncement(announcementId: string): Promise<void> {
+    const { auth, db } = this.ensureInit();
+    if (!auth.currentUser?.emailVerified) {
+      throw new Error('Vui lòng xác thực Email quản trị trước khi xóa thông báo.');
+    }
+    await deleteDoc(doc(db, 'system_announcements', announcementId));
+  }
+}
+
+export const firebaseBackend = new FirebaseBackend();

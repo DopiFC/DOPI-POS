@@ -1,0 +1,6 @@
+{
+  "name": "DOPI POS",
+  "description": "Ứng dụng quản lý bán hàng FnB chuyên sâu (cà phê, trà sữa, quán ăn, nhà hàng) đồng bộ thời gian thực, KDS bếp/bar, VietQR động, chốt ca và tính cost định lượng.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

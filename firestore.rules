@@ -1,0 +1,328 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Default-Deny Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Reusable Hardened Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'nhgb2605@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function storeExists(storeId) {
+      return isValidId(storeId)
+        && exists(/databases/$(database)/documents/stores/$(storeId));
+    }
+
+    function isStoreOwner(storeId) {
+      return isSignedIn()
+        && storeExists(storeId)
+        && get(/databases/$(database)/documents/stores/$(storeId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isValidStore(data) {
+      return data.keys().hasAll(['id', 'name', 'ownerUid', 'ownerEmail', 'createdAt', 'trialEndsAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.ownerEmail is string && data.ownerEmail.size() >= 1 && data.ownerEmail.size() <= 160
+        && data.createdAt is number
+        && data.trialEndsAt is number;
+    }
+
+    function isValidStoreCodeIndex(data) {
+      return data.keys().hasAll(['storeCode', 'storeId', 'ownerUid', 'trialEndsAt'])
+        && data.storeCode is string && data.storeCode.size() >= 4 && data.storeCode.size() <= 24
+        && data.storeId is string && isValidId(data.storeId)
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.trialEndsAt is number;
+    }
+
+    function isValidLicenseKey(data) {
+      return data.keys().hasAll(['code', 'planId', 'durationDays', 'priceVnd', 'status', 'createdAt'])
+        && data.code is string && data.code.size() >= 8 && data.code.size() <= 40
+        && data.planId in ['1M', '3M', '6M', '1Y']
+        && data.durationDays is number && data.durationDays > 0 && data.durationDays <= 366
+        && data.priceVnd is number && data.priceVnd >= 0
+        && data.status in ['unused', 'active', 'revoked']
+        && data.createdAt is number;
+    }
+
+    function isValidTable(data) {
+      return data.keys().hasAll(['id', 'name', 'zone', 'status'])
+        && data.id is string && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.zone is string && data.zone.size() >= 1 && data.zone.size() <= 60
+        && data.status in ['available', 'serving', 'waiting_payment'];
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll(['id', 'orderCode', 'tableId', 'status', 'createdAt'])
+        && data.id is string && isValidId(data.id)
+        && data.orderCode is string && data.orderCode.size() >= 1 && data.orderCode.size() <= 40
+        && data.tableId is string && isValidId(data.tableId)
+        && data.status in ['open', 'waiting_payment', 'paid', 'cancelled']
+        && data.createdAt is number;
+    }
+
+    function isValidOrderItem(data) {
+      return data.keys().hasAll(['id', 'orderId', 'menuItemId', 'menuItemName', 'quantity', 'unitPrice', 'orderedByName', 'orderedAt'])
+        && data.id is string && isValidId(data.id)
+        && data.orderId is string && isValidId(data.orderId)
+        && data.menuItemId is string && isValidId(data.menuItemId)
+        && data.menuItemName is string && data.menuItemName.size() >= 1 && data.menuItemName.size() <= 120
+        && data.quantity is number && data.quantity >= 1 && data.quantity <= 999
+        && data.unitPrice is number && data.unitPrice >= 0
+        && data.orderedByName is string && data.orderedByName.size() >= 1 && data.orderedByName.size() <= 100
+        && data.orderedAt is number;
+    }
+
+    function isValidCustomer(data) {
+      return data.keys().hasAll(['id', 'phone', 'name', 'points', 'createdAt'])
+        && data.id is string && data.id.size() >= 6 && data.id.size() <= 30
+        && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 30
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.points is number && data.points >= 0
+        && data.createdAt is number;
+    }
+
+    function isValidDebt(data) {
+      return data.keys().hasAll(['id', 'orderId', 'customerName', 'customerPhone', 'amount', 'paidAmount', 'status', 'createdAt'])
+        && data.id is string && isValidId(data.id)
+        && data.orderId is string && isValidId(data.orderId)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120
+        && data.customerPhone is string && data.customerPhone.size() >= 6 && data.customerPhone.size() <= 30
+        && data.amount is number && data.amount >= 0
+        && data.paidAmount is number && data.paidAmount >= 0
+        && data.status in ['unpaid', 'paid']
+        && data.createdAt is number;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'action', 'actorName', 'actorRole', 'details', 'createdAt'])
+        && data.id is string && isValidId(data.id)
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 60
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
+        && data.actorRole is string && data.actorRole.size() >= 1 && data.actorRole.size() <= 40
+        && data.details is string && data.details.size() >= 1 && data.details.size() <= 400
+        && data.createdAt is number;
+    }
+
+    function isValidAnnouncement(data) {
+      return data.keys().hasAll(['id', 'version', 'title', 'content', 'published', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'version', 'title', 'content', 'pinned', 'published', 'createdAt', 'updatedAt', 'createdByEmail'])
+        && data.id is string && isValidId(data.id)
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 32
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 2000
+        && (!('pinned' in data) || data.pinned is bool)
+        && data.published is bool
+        && data.createdAt is number
+        && data.updatedAt is number
+        && (!('createdByEmail' in data) || (data.createdByEmail is string && data.createdByEmail.size() <= 160));
+    }
+
+    // Connectivity health-check document
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // 2.5 Global System Announcements (Super Admin authors; all stores/staff read published notices)
+    match /system_announcements/{announcementId} {
+      allow get: if isValidId(announcementId) && (existing().published == true || isSuperAdmin());
+      allow list: if resource.data.published == true || isSuperAdmin();
+      allow create: if isValidId(announcementId) && isSuperAdmin() && isValidAnnouncement(incoming());
+      allow update: if isValidId(announcementId) && isSuperAdmin() && isValidAnnouncement(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(announcementId) && isSuperAdmin();
+    }
+
+    // 3. Super Admin License Keys (Strict Admin + Atomic Owner Redemption)
+    match /license_keys/{keyCode} {
+      allow get: if isValidId(keyCode) && isSignedIn();
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(keyCode) && isSuperAdmin() && isValidLicenseKey(incoming());
+      allow delete: if isValidId(keyCode) && isSuperAdmin();
+      allow update: if isValidId(keyCode) && isValidLicenseKey(incoming()) && (
+        isSuperAdmin() || (
+          isSignedIn()
+          && existing().status == 'unused'
+          && incoming().status == 'active'
+          && incoming().code == existing().code
+          && incoming().planId == existing().planId
+          && incoming().durationDays == existing().durationDays
+          && incoming().priceVnd == existing().priceVnd
+          && incoming().createdAt == existing().createdAt
+          && incoming().activatedByUid == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'activatedByUid', 'activatedByEmail', 'activatedStoreId', 'activatedAt', 'expiresAt'
+          ])
+        )
+      );
+    }
+
+    // 4. ID Quán Lookup Index (Get-only by exact storeCode; NO list/dump allowed)
+    match /store_codes/{storeCode} {
+      allow get: if isValidId(storeCode);
+      allow list: if false;
+      allow create: if isValidId(storeCode)
+        && isSignedIn()
+        && isValidStoreCodeIndex(incoming())
+        && (isSuperAdmin() || incoming().ownerUid == request.auth.uid);
+      allow update: if isValidId(storeCode)
+        && isSignedIn()
+        && isValidStoreCodeIndex(incoming())
+        && (isSuperAdmin() || existing().ownerUid == request.auth.uid)
+        && incoming().storeId == existing().storeId
+        && incoming().ownerUid == existing().ownerUid;
+      allow delete: if isValidId(storeCode) && isSuperAdmin();
+    }
+
+    // 5. Isolated Staff Lookup Index (Get-only by storeId+email+phone hash; NO list/dump allowed)
+    match /staff_lookup/{credentialHash} {
+      allow get: if isValidId(credentialHash);
+      allow list: if false;
+      allow create, update: if isValidId(credentialHash)
+        && isSignedIn()
+        && incoming().storeId is string
+        && isStoreOwner(incoming().storeId);
+      allow delete: if isValidId(credentialHash)
+        && isSignedIn()
+        && existing().storeId is string
+        && isStoreOwner(existing().storeId);
+    }
+
+    // 6. Stores & Subcollections
+    match /stores/{storeId} {
+      // Exact storeId get allowed after staff validates ID Quán + Email + SĐT; listing ALL stores strictly Owner/SuperAdmin only
+      allow get: if isValidId(storeId);
+      allow list: if isSuperAdmin() || (isSignedIn() && existing().ownerUid == request.auth.uid);
+      allow create: if isValidId(storeId)
+        && isSignedIn()
+        && isValidStore(incoming())
+        && incoming().ownerUid == request.auth.uid;
+      allow update: if isValidId(storeId)
+        && isValidStore(incoming())
+        && (isStoreOwner(storeId) || isSuperAdmin())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(storeId) && isSuperAdmin();
+
+      // Operational POS subcollections synced in real time by Owner & Staff devices (NO Anonymous Auth required)
+      match /tables/{tableId} {
+        allow get: if isValidId(tableId) && storeExists(storeId);
+        allow list: if storeExists(storeId);
+        allow create, update: if isValidId(tableId) && storeExists(storeId) && isValidTable(incoming());
+        allow delete: if isValidId(tableId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+
+      match /menu_items/{itemId} {
+        allow get: if isValidId(itemId) && storeExists(storeId);
+        allow list: if storeExists(storeId);
+        allow create, update, delete: if isValidId(itemId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+
+      match /promotions/{promoId} {
+        allow get: if isValidId(promoId) && storeExists(storeId);
+        allow list: if storeExists(storeId);
+        allow create, update, delete: if isValidId(promoId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+
+      match /orders/{orderId} {
+        allow get: if isValidId(orderId) && storeExists(storeId);
+        allow list: if storeExists(storeId);
+        allow create, update: if isValidId(orderId) && storeExists(storeId) && isValidOrder(incoming());
+        allow delete: if isValidId(orderId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+
+      match /order_items/{orderItemId} {
+        allow get: if isValidId(orderItemId) && storeExists(storeId);
+        allow list: if storeExists(storeId);
+        allow create, update: if isValidId(orderItemId) && storeExists(storeId) && isValidOrderItem(incoming());
+        allow delete: if isValidId(orderItemId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+
+      match /customers/{customerId} {
+        allow get: if isValidId(customerId) && storeExists(storeId);
+        allow list: if storeExists(storeId);
+        allow create, update: if isValidId(customerId) && storeExists(storeId) && isValidCustomer(incoming());
+        allow delete: if isValidId(customerId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+
+      match /debts/{debtId} {
+        allow get: if isValidId(debtId) && storeExists(storeId);
+        allow list: if storeExists(storeId);
+        allow create, update: if isValidId(debtId) && storeExists(storeId) && isValidDebt(incoming());
+        allow delete: if isValidId(debtId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+
+      // Sensitive Owner-Only Collections (Cost/COGS, Suppliers, Purchasing, Staff PII, Cash Shifts, Audit Log Reads)
+      match /ingredients/{ingredientId} {
+        allow get: if isValidId(ingredientId) && (isStoreOwner(storeId) || isSuperAdmin());
+        allow list: if isStoreOwner(storeId) || isSuperAdmin();
+        allow create, update, delete: if isValidId(ingredientId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+
+      match /suppliers/{supplierId} {
+        allow get: if isValidId(supplierId) && (isStoreOwner(storeId) || isSuperAdmin());
+        allow list: if isStoreOwner(storeId) || isSuperAdmin();
+        allow create, update, delete: if isValidId(supplierId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+
+      match /purchase_orders/{poId} {
+        allow get: if isValidId(poId) && (isStoreOwner(storeId) || isSuperAdmin());
+        allow list: if isStoreOwner(storeId) || isSuperAdmin();
+        allow create, update, delete: if isValidId(poId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+
+      match /stock_movements/{movementId} {
+        allow get: if isValidId(movementId) && (isStoreOwner(storeId) || isSuperAdmin());
+        allow list: if isStoreOwner(storeId) || isSuperAdmin();
+        allow create: if isValidId(movementId) && (isStoreOwner(storeId) || isSuperAdmin());
+        allow update, delete: if false;
+      }
+
+      match /staff/{staffId} {
+        allow get: if isValidId(staffId) && (isStoreOwner(storeId) || isSuperAdmin());
+        allow list: if isStoreOwner(storeId) || isSuperAdmin();
+        allow create, update, delete: if isValidId(staffId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+
+      match /shifts/{shiftId} {
+        allow get: if isValidId(shiftId) && (isStoreOwner(storeId) || isSuperAdmin());
+        allow list: if isStoreOwner(storeId) || isSuperAdmin();
+        allow create, update, delete: if isValidId(shiftId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+
+      // Immutable anti-loss audit logs (Owner reads; POS devices can append validated events)
+      match /audit_logs/{logId} {
+        allow get: if isValidId(logId) && (isStoreOwner(storeId) || isSuperAdmin());
+        allow list: if isStoreOwner(storeId) || isSuperAdmin();
+        allow create: if isValidId(logId) && storeExists(storeId) && isValidAuditLog(incoming());
+        allow update, delete: if false;
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+interface Html2CanvasOptions {
+  backgroundColor?: string | null;
+  scale?: number;
+  useCORS?: boolean;
+  logging?: boolean;
+  onclone?: (clonedDoc: Document) => void;
+}
+
+declare global {
+  interface Window {
+    html2canvas?: (element: HTMLElement, options?: Html2CanvasOptions) => Promise<HTMLCanvasElement>;
+  }
+}
+
+export {};
