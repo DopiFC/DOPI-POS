@@ -44,7 +44,11 @@ jobs:
           VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
           VITE_FIREBASE_DATABASE_ID: ${{ secrets.VITE_FIREBASE_DATABASE_ID }}
-        run: npm run build
+        run: |
+          if [ -z "$VITE_FIREBASE_CONFIG_JSON" ] && [ -z "$VITE_FIREBASE_API_KEY" ] && [ ! -f firebase-applet-config.json ]; then
+            echo "::warning::Missing VITE_FIREBASE_CONFIG_JSON (or VITE_FIREBASE_API_KEY) GitHub Secret. Set it in Settings -> Secrets and variables -> Actions so DOPI POS connects to Firestore."
+          fi
+          npm run build
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
