@@ -2,6 +2,22 @@
 <html lang="vi">
   <head>
     <meta charset="UTF-8" />
+    <!-- GH_PAGES_ROOT_REDIRECT_START -->
+    <script>
+      (function () {
+        var host = window.location.hostname || "";
+        var path = window.location.pathname || "/";
+        if (/\.github\.io$/i.test(host) && !/\/docs(\/|$)/.test(path)) {
+          var base = path.endsWith("/")
+            ? path
+            : /\.html?$/i.test(path)
+              ? path.replace(/\/[^/]*$/, "/")
+              : path + "/";
+          window.location.replace(base + "docs/" + window.location.search + window.location.hash);
+        }
+      })();
+    </script>
+    <!-- GH_PAGES_ROOT_REDIRECT_END -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <link
       rel="icon"

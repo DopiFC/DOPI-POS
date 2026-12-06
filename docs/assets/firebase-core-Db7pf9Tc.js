@@ -1,0 +1,1 @@
+import{k as e}from"./firebase-firestore-NT8rvjym.js";e(`firebase`,`13.4.0`,`app`);
