@@ -632,13 +632,26 @@ export function ThermalReceiptModal({
                   </td>
                 </tr>
 
-                {totalDiscount > 0 && (
+                {(order.discountAmount || 0) > 0 && (
                   <tr>
                     <td style={{ padding: '3px 0', color: '#374151' }}>
                       Giảm giá{order.promotionCode ? ` (${order.promotionCode})` : ''}
                     </td>
                     <td style={{ padding: '3px 0', textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      -{formatInvoiceAmount(totalDiscount)}
+                      -{formatInvoiceAmount(order.discountAmount || 0)}
+                    </td>
+                  </tr>
+                )}
+
+                {(order.pointsDiscount || 0) > 0 && (
+                  <tr>
+                    <td style={{ padding: '3px 0', color: '#374151' }}>
+                      {order.loyaltyRewardName
+                        ? `Đổi điểm: ${order.loyaltyRewardName}`
+                        : `Đổi điểm tích lũy${order.pointsRedeemed ? ` (${order.pointsRedeemed}đ)` : ''}`}
+                    </td>
+                    <td style={{ padding: '3px 0', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      -{formatInvoiceAmount(order.pointsDiscount || 0)}
                     </td>
                   </tr>
                 )}

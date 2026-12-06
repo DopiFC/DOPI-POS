@@ -54,10 +54,29 @@ export interface QuickReply {
   createdAt: number;
 }
 
+export type LoyaltyRewardType =
+  | 'free_upsize'
+  | 'free_topping'
+  | 'discount_amount'
+  | 'discount_percent'
+  | 'free_item';
+
+export interface LoyaltyRewardRule {
+  id: string;
+  name: string;
+  pointsRequired: number;
+  rewardType: LoyaltyRewardType;
+  discountValue?: number; // VNĐ (discount_amount) hoặc % (discount_percent)
+  maxDiscountVnd?: number; // Mức giảm tối đa cho free_upsize, free_topping, discount_percent, free_item
+  description?: string;
+  active: boolean;
+}
+
 export interface LoyaltyConfig {
   enabled: boolean;
   vndPerPoint: number; // VD: 10000đ = 1 điểm
   pointRedeemValue: number; // VD: 1 điểm = 1000đ giảm giá
+  rewards?: LoyaltyRewardRule[];
 }
 
 export interface BankConfig {
@@ -81,6 +100,7 @@ export interface StoreProfile {
   bank: BankConfig;
   channelCommissions?: ChannelCommissionConfig;
   loyaltyConfig?: LoyaltyConfig;
+  toppings?: ToppingOption[];
   createdAt: number;
   trialEndsAt: number;
   licenseEndsAt: number | null;
@@ -115,6 +135,15 @@ export interface DiningTable {
 export interface RecipeIngredient {
   ingredientId: string;
   quantity: number; // theo đơn vị cơ bản (g, ml, cái...)
+}
+
+export interface ToppingOption {
+  id: string;
+  name: string;
+  price: number;
+  available: boolean;
+  recipe: RecipeIngredient[];
+  note?: string;
 }
 
 export interface ComboComponent {
@@ -252,6 +281,8 @@ export interface Order {
   pointsRedeemed?: number;
   pointsDiscount?: number;
   pointsEarned?: number;
+  loyaltyRewardId?: string;
+  loyaltyRewardName?: string;
   customerId?: string;
   customerPhone?: string;
   customerName?: string;

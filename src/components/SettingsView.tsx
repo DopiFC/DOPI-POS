@@ -2,6 +2,7 @@ import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Award,
   Bike,
+  Gift,
   ImagePlus,
   Pencil,
   Plus,
@@ -14,8 +15,14 @@ import {
 } from 'lucide-react';
 import { TABLE_ZONES, VIETQR_BANKS } from '../config/firebaseConfig';
 import { dopiBackend } from '../services/backend';
-import type { DiningTable, StoreSnapshot } from '../types/pos';
-import { computeVietQrUrl, resolveChannelCommissions, resolveLoyaltyConfig } from '../utils/posMath';
+import type { DiningTable, LoyaltyRewardRule, LoyaltyRewardType, StoreSnapshot } from '../types/pos';
+import {
+  computeVietQrUrl,
+  formatVnd,
+  generateId,
+  resolveChannelCommissions,
+  resolveLoyaltyConfig,
+} from '../utils/posMath';
 
 interface SettingsViewProps {
   snapshot: StoreSnapshot;
@@ -73,10 +80,22 @@ export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
   const [shopeeFee, setShopeeFee] = useState(String(initialCommissions.shopeefood));
   const [beFee, setBeFee] = useState(String(initialCommissions.befood));
 
-  // Loyalty CRM config
+  // Loyalty CRM config + Configurable Milestone Rewards
   const [loyaltyEnabled, setLoyaltyEnabled] = useState(initialLoyalty.enabled);
   const [vndPerPoint, setVndPerPoint] = useState(String(initialLoyalty.vndPerPoint));
   const [pointRedeemValue, setPointRedeemValue] = useState(String(initialLoyalty.pointRedeemValue));
+  const [loyaltyRewards, setLoyaltyRewards] = useState<LoyaltyRewardRule[]>(initialLoyalty.rewards || []);
+
+  // Loyalty Reward Rule modal
+  const [rewardModalOpen, setRewardModalOpen] = useState(false);
+  const [editingReward, setEditingReward] = useState<LoyaltyRewardRule | null>(null);
+  const [rewName, setRewName] = useState('');
+  const [rewPoints, setRewPoints] = useState('10');
+  const [rewType, setRewType] = useState<LoyaltyRewardType>('free_upsize');
+  const [rewDiscountVal, setRewDiscountVal] = useState('20000');
+  const [rewMaxDiscount, setRewMaxDiscount] = useState('10000');
+  const [rewDesc, setRewDesc] = useState('');
+  const [rewActive, setRewActive] = useState(true);
 
   const [busy, setBusy] = useState(false);
 
@@ -152,6 +171,7 @@ export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
           enabled: loyaltyEnabled,
           vndPerPoint: Math.max(1000, Math.round(Number(vndPerPoint) || 10000)),
           pointRedeemValue: Math.max(100, Math.round(Number(pointRedeemValue) || 1000)),
+          rewards: loyaltyRewards,
         },
       });
       onNotify('success', 'Đã lưu toàn bộ cài đặt quán, logo, phí sàn & tích điểm');
@@ -160,6 +180,155 @@ export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
     } finally {
       setBusy(false);
     }
+  }
+
+  function buildLoyaltyPayload(nextRewards: LoyaltyRewardRule[]) {
+    return {
+      enabled: loyaltyEnabled,
+      vndPerPoint: Math.max(1000, Math.round(Number(vndPerPoint) || 10000)),
+      pointRedeemValue: Math.max(100, Math.round(Number(pointRedeemValue) || 1000)),
+      rewards: nextRewards,
+    };
+  }
+
+  function openNewReward(presetType: LoyaltyRewardType = 'free_upsize') {
+    setEditingReward(null);
+    setRewType(presetType);
+    if (presetType === 'free_upsize') {
+      setRewName('Miễn phí Up Size (M / L)');
+      setRewPoints('10');
+      setRewDiscountVal('0');
+      setRewMaxDiscount('10000');
+      setRewDesc('Đổi điểm miễn phí phụ thu nâng size cho 1 ly');
+    } else if (presetType === 'free_topping') {
+      setRewName('Tặng 1 Topping bất kỳ');
+      setRewPoints('15');
+      setRewDiscountVal('0');
+      setRewMaxDiscount('12000');
+      setRewDesc('Đổi điểm tặng 1 phần topping yêu thích');
+    } else if (presetType === 'free_item') {
+      setRewName('Tặng 1 ly nước miễn phí');
+      setRewPoints('40');
+      setRewDiscountVal('0');
+      setRewMaxDiscount('35000');
+      setRewDesc('Đổi điểm tặng ngay 1 món tối đa 35.000đ');
+    } else if (presetType === 'discount_percent') {
+      setRewName('Giảm 20% tổng hóa đơn');
+      setRewPoints('20');
+      setRewDiscountVal('20');
+      setRewMaxDiscount('30000');
+      setRewDesc('Đổi điểm giảm % tổng hóa đơn');
+    } else {
+      setRewName('Giảm 25.000đ hóa đơn');
+      setRewPoints('25');
+      setRewDiscountVal('25000');
+      setRewMaxDiscount('0');
+      setRewDesc('Đổi điểm trừ tiền trực tiếp vào hóa đơn');
+    }
+    setRewActive(true);
+    setRewardModalOpen(true);
+  }
+
+  function openEditReward(rule: LoyaltyRewardRule) {
+    setEditingReward(rule);
+    setRewName(rule.name);
+    setRewPoints(String(rule.pointsRequired));
+    setRewType(rule.rewardType);
+    setRewDiscountVal(String(rule.discountValue ?? 0));
+    setRewMaxDiscount(String(rule.maxDiscountVnd ?? 0));
+    setRewDesc(rule.description || '');
+    setRewActive(rule.active);
+    setRewardModalOpen(true);
+  }
+
+  async function handleSaveReward(e: FormEvent) {
+    e.preventDefault();
+    if (!rewName.trim()) {
+      onNotify('warning', 'Vui lòng nhập tên ưu đãi.');
+      return;
+    }
+    const pts = Math.max(1, Math.round(Number(rewPoints) || 0));
+    const discVal = Math.max(0, Math.round(Number(rewDiscountVal) || 0));
+    const maxDisc = Math.max(0, Math.round(Number(rewMaxDiscount) || 0));
+
+    const nextRule: LoyaltyRewardRule = {
+      id: editingReward?.id || generateId('rew'),
+      name: rewName.trim(),
+      pointsRequired: pts,
+      rewardType: rewType,
+      ...(rewType === 'discount_amount' || rewType === 'discount_percent' ? { discountValue: discVal } : {}),
+      ...(rewType !== 'discount_amount' && maxDisc > 0 ? { maxDiscountVnd: maxDisc } : {}),
+      ...(rewDesc.trim() ? { description: rewDesc.trim() } : {}),
+      active: rewActive,
+    };
+
+    const nextRewards = (
+      editingReward
+        ? loyaltyRewards.map((r) => (r.id === editingReward.id ? nextRule : r))
+        : [...loyaltyRewards, nextRule]
+    ).sort((a, b) => a.pointsRequired - b.pointsRequired);
+
+    setLoyaltyRewards(nextRewards);
+    setBusy(true);
+    try {
+      await dopiBackend.updateStoreProfile(snapshot.store.id, {
+        loyaltyConfig: buildLoyaltyPayload(nextRewards),
+      });
+      setRewardModalOpen(false);
+      onNotify(
+        'success',
+        editingReward ? `Đã cập nhật mốc "${nextRule.name}"` : `Đã thêm mốc đổi điểm "${nextRule.name}"`,
+        `Khách tích đủ ${nextRule.pointsRequired} điểm có thể đổi ngay khi thanh toán POS.`
+      );
+    } catch (err) {
+      onNotify('error', 'Không thể lưu mốc ưu đãi', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleRewardActive(rule: LoyaltyRewardRule) {
+    const nextRewards = loyaltyRewards.map((r) =>
+      r.id === rule.id ? { ...r, active: !r.active } : r
+    );
+    setLoyaltyRewards(nextRewards);
+    try {
+      await dopiBackend.updateStoreProfile(snapshot.store.id, {
+        loyaltyConfig: buildLoyaltyPayload(nextRewards),
+      });
+      onNotify('info', !rule.active ? `Đã bật ưu đãi "${rule.name}"` : `Đã tạm tắt ưu đãi "${rule.name}"`);
+    } catch (err) {
+      onNotify('error', 'Không thể cập nhật trạng thái ưu đãi', err instanceof Error ? err.message : undefined);
+    }
+  }
+
+  async function handleDeleteReward(rule: LoyaltyRewardRule) {
+    const nextRewards = loyaltyRewards.filter((r) => r.id !== rule.id);
+    setLoyaltyRewards(nextRewards);
+    try {
+      await dopiBackend.updateStoreProfile(snapshot.store.id, {
+        loyaltyConfig: buildLoyaltyPayload(nextRewards),
+      });
+      onNotify('info', `Đã xóa mốc ưu đãi "${rule.name}"`);
+    } catch (err) {
+      onNotify('error', 'Không thể xóa mốc ưu đãi', err instanceof Error ? err.message : undefined);
+    }
+  }
+
+  function formatRewardSummary(rule: LoyaltyRewardRule): string {
+    if (rule.rewardType === 'free_upsize') {
+      return `Miễn phí Up Size${rule.maxDiscountVnd ? ` (tối đa ${formatVnd(rule.maxDiscountVnd)})` : ''}`;
+    }
+    if (rule.rewardType === 'free_topping') {
+      return `Tặng 1 Topping${rule.maxDiscountVnd ? ` (tối đa ${formatVnd(rule.maxDiscountVnd)})` : ''}`;
+    }
+    if (rule.rewardType === 'free_item') {
+      return `Tặng 1 món${rule.maxDiscountVnd ? ` (tối đa ${formatVnd(rule.maxDiscountVnd)})` : ''}`;
+    }
+    if (rule.rewardType === 'discount_percent') {
+      return `Giảm ${rule.discountValue || 0}%${rule.maxDiscountVnd ? ` (tối đa ${formatVnd(rule.maxDiscountVnd)})` : ''}`;
+    }
+    return `Giảm thẳng ${formatVnd(rule.discountValue || 0)}`;
   }
 
   function openNewTable() {
@@ -418,123 +587,227 @@ export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
           </div>
         </div>
 
-        {/* Delivery App Commissions & Loyalty CRM Settings */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-5 space-y-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+        {/* Delivery App Commissions */}
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+          <div className="flex items-center gap-2">
+            <Bike className="w-4 h-4 text-[#2563EB]" aria-hidden="true" />
+            <div>
+              <h2 className="text-sm font-bold text-[#0F172A]">Chiết khấu Kênh App Giao hàng (%)</h2>
+              <p className="text-[11px] text-[#64748B]">
+                Tự động trừ phí sàn vào Báo cáo lợi nhuận ròng khi bán qua App. Đơn Tại bàn &amp; Mang về mặc định 0%.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label htmlFor="cfg-grab" className="block text-xs font-semibold text-slate-700 mb-1">
+                GrabFood (%)
+              </label>
+              <input
+                id="cfg-grab"
+                type="number"
+                min={0}
+                max={60}
+                step={0.5}
+                value={grabFee}
+                onChange={(e) => setGrabFee(e.target.value)}
+                className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-shopee" className="block text-xs font-semibold text-slate-700 mb-1">
+                ShopeeFood (%)
+              </label>
+              <input
+                id="cfg-shopee"
+                type="number"
+                min={0}
+                max={60}
+                step={0.5}
+                value={shopeeFee}
+                onChange={(e) => setShopeeFee(e.target.value)}
+                className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-be" className="block text-xs font-semibold text-slate-700 mb-1">
+                BeFood (%)
+              </label>
+              <input
+                id="cfg-be"
+                type="number"
+                min={0}
+                max={60}
+                step={0.5}
+                value={beFee}
+                onChange={(e) => setBeFee(e.target.value)}
+                className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Upgraded Loyalty CRM & Custom Reward Milestones */}
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex items-center gap-2">
-              <Bike className="w-4 h-4 text-[#2563EB]" aria-hidden="true" />
+              <Award className="w-4 h-4 text-[#2563EB]" aria-hidden="true" />
               <div>
-                <h2 className="text-sm font-bold text-[#0F172A]">Chiết khấu Kênh App Giao hàng (%)</h2>
+                <h2 className="text-sm font-bold text-[#0F172A]">
+                  Chương trình Tích điểm &amp; Đổi ưu đãi Khách hàng (CRM)
+                </h2>
                 <p className="text-[11px] text-[#64748B]">
-                  Tự động trừ phí sàn vào Báo cáo lợi nhuận ròng khi bán qua App.
+                  Tự thiết lập tỷ lệ tích điểm và các mốc đổi ưu đãi riêng cho quán (Free Up Size, tặng Topping, giảm giá, tặng ly...).
                 </p>
               </div>
             </div>
-
-            <div className="grid grid-cols-3 gap-3">
-              <div>
-                <label htmlFor="cfg-grab" className="block text-xs font-semibold text-slate-700 mb-1">
-                  GrabFood (%)
-                </label>
-                <input
-                  id="cfg-grab"
-                  type="number"
-                  min={0}
-                  max={60}
-                  step={0.5}
-                  value={grabFee}
-                  onChange={(e) => setGrabFee(e.target.value)}
-                  className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label htmlFor="cfg-shopee" className="block text-xs font-semibold text-slate-700 mb-1">
-                  ShopeeFood (%)
-                </label>
-                <input
-                  id="cfg-shopee"
-                  type="number"
-                  min={0}
-                  max={60}
-                  step={0.5}
-                  value={shopeeFee}
-                  onChange={(e) => setShopeeFee(e.target.value)}
-                  className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label htmlFor="cfg-be" className="block text-xs font-semibold text-slate-700 mb-1">
-                  BeFood (%)
-                </label>
-                <input
-                  id="cfg-be"
-                  type="number"
-                  min={0}
-                  max={60}
-                  step={0.5}
-                  value={beFee}
-                  onChange={(e) => setBeFee(e.target.value)}
-                  className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg"
-                />
-              </div>
-            </div>
-            <p className="text-[11px] text-[#64748B]">
-              Đơn <strong>Tại bàn</strong> và <strong>Mang về</strong> mặc định phí sàn 0%.
-            </p>
+            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={loyaltyEnabled}
+                onChange={(e) => setLoyaltyEnabled(e.target.checked)}
+                className="w-4 h-4 accent-[#0F172A]"
+              />
+              <span>{loyaltyEnabled ? 'Đang bật tích điểm' : 'Đang tắt'}</span>
+            </label>
           </div>
 
-          <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-5 space-y-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <Award className="w-4 h-4 text-[#2563EB]" aria-hidden="true" />
-                <div>
-                  <h2 className="text-sm font-bold text-[#0F172A]">Tích điểm Khách hàng (CRM)</h2>
-                  <p className="text-[11px] text-[#64748B]">
-                    Tích điểm theo SĐT khi thanh toán và quy đổi giảm giá lần sau.
-                  </p>
-                </div>
-              </div>
-              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer shrink-0">
-                <input
-                  type="checkbox"
-                  checked={loyaltyEnabled}
-                  onChange={(e) => setLoyaltyEnabled(e.target.checked)}
-                  className="w-4 h-4 accent-[#0F172A]"
-                />
-                <span>{loyaltyEnabled ? 'Đang bật' : 'Đang tắt'}</span>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="cfg-vnd-pt" className="block text-xs font-semibold text-slate-700 mb-1">
+                Số tiền tích 1 điểm (VNĐ)
               </label>
+              <input
+                id="cfg-vnd-pt"
+                type="number"
+                min={1000}
+                step={1000}
+                value={vndPerPoint}
+                onChange={(e) => setVndPerPoint(e.target.value)}
+                className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-redeem-val" className="block text-xs font-semibold text-slate-700 mb-1">
+                Giá trị quy đổi tiền mặt / 1 điểm (VNĐ)
+              </label>
+              <input
+                id="cfg-redeem-val"
+                type="number"
+                min={100}
+                step={100}
+                value={pointRedeemValue}
+                onChange={(e) => setPointRedeemValue(e.target.value)}
+                className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg"
+              />
+            </div>
+          </div>
+
+          {/* Milestone Reward Rules Builder */}
+          <div className="pt-3 border-t border-slate-200 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Gift className="w-4 h-4 text-[#059669]" aria-hidden="true" />
+                <h3 className="text-xs font-bold text-[#0F172A]">
+                  Mốc điểm đổi ưu đãi ({loyaltyRewards.length})
+                </h3>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => openNewReward('free_upsize')}
+                  className="h-8 px-2.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#2563EB] text-[11px] font-semibold transition-colors"
+                >
+                  + Free Up Size
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openNewReward('free_topping')}
+                  className="h-8 px-2.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-[#059669] text-[11px] font-semibold transition-colors"
+                >
+                  + Tặng Topping
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openNewReward('free_item')}
+                  className="h-8 px-2.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-[#D97706] text-[11px] font-semibold transition-colors"
+                >
+                  + Tặng 1 ly
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openNewReward('discount_amount')}
+                  className="h-8 px-3 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Thêm mốc mới</span>
+                </button>
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label htmlFor="cfg-vnd-pt" className="block text-xs font-semibold text-slate-700 mb-1">
-                  Số tiền tích 1 điểm (VNĐ)
-                </label>
-                <input
-                  id="cfg-vnd-pt"
-                  type="number"
-                  min={1000}
-                  step={1000}
-                  value={vndPerPoint}
-                  onChange={(e) => setVndPerPoint(e.target.value)}
-                  className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg"
-                />
+            {loyaltyRewards.length === 0 ? (
+              <div className="p-4 rounded-xl border border-dashed border-slate-200 bg-[#F8FAFC] text-center text-xs text-[#64748B]">
+                Chưa có mốc ưu đãi nào. Bấm các nút ở trên để tạo ưu đãi Free Up Size, Tặng Topping hoặc Giảm giá theo điểm.
               </div>
-              <div>
-                <label htmlFor="cfg-redeem-val" className="block text-xs font-semibold text-slate-700 mb-1">
-                  Giá trị đổi 1 điểm (VNĐ)
-                </label>
-                <input
-                  id="cfg-redeem-val"
-                  type="number"
-                  min={100}
-                  step={100}
-                  value={pointRedeemValue}
-                  onChange={(e) => setPointRedeemValue(e.target.value)}
-                  className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg"
-                />
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {loyaltyRewards.map((rule) => (
+                  <div
+                    key={rule.id}
+                    className={`p-3.5 rounded-xl border flex items-start justify-between gap-2.5 transition-colors ${
+                      rule.active ? 'bg-[#F8FAFC] border-slate-200' : 'bg-slate-50/50 border-slate-200/70 opacity-65'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="px-2 py-0.5 rounded-md bg-[#2563EB] text-white font-mono text-[11px] font-bold tabular-nums">
+                          {rule.pointsRequired} điểm
+                        </span>
+                        <p className="text-xs font-bold text-[#0F172A] truncate">{rule.name}</p>
+                      </div>
+                      <p className="text-[11px] font-semibold text-[#059669]">
+                        {formatRewardSummary(rule)}
+                      </p>
+                      {rule.description && (
+                        <p className="text-[11px] text-[#64748B] line-clamp-1">{rule.description}</p>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={rule.active}
+                        aria-label={rule.active ? `Tắt ${rule.name}` : `Bật ${rule.name}`}
+                        onClick={() => handleToggleRewardActive(rule)}
+                        className={`w-8 h-5 rounded-full p-0.5 transition-colors flex items-center mr-1 ${
+                          rule.active ? 'bg-[#059669] justify-end' : 'bg-slate-300 justify-start'
+                        }`}
+                      >
+                        <span className="w-4 h-4 rounded-full bg-white shadow-xs" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openEditReward(rule)}
+                        aria-label={`Sửa ưu đãi ${rule.name}`}
+                        className="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 flex items-center justify-center"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteReward(rule)}
+                        aria-label={`Xóa ưu đãi ${rule.name}`}
+                        className="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-[#FFF1F2] hover:text-[#E11D48] text-slate-500 flex items-center justify-center"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
-            </div>
+            )}
           </div>
         </div>
 
@@ -755,6 +1028,161 @@ export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
               </button>
               <button type="submit" disabled={busy} className="h-10 px-5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold">
                 Lưu bàn
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Add/Edit Loyalty Reward Rule Modal */}
+      {rewardModalOpen && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-slate-900/55 backdrop-blur-xs">
+          <form
+            onSubmit={handleSaveReward}
+            className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4 shadow-[0_16px_48px_rgba(15,23,42,0.18)]"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-[15px] font-bold text-[#0F172A]">
+                {editingReward ? 'Chỉnh sửa Mốc ưu đãi tích điểm' : 'Tạo Mốc đổi điểm nhận ưu đãi'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRewardModalOpen(false)}
+                aria-label="Đóng"
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div>
+              <label htmlFor="rew-name" className="block text-xs font-semibold text-slate-700 mb-1">
+                Tên ưu đãi hiển thị trên POS
+              </label>
+              <input
+                id="rew-name"
+                type="text"
+                required
+                value={rewName}
+                onChange={(e) => setRewName(e.target.value)}
+                placeholder="VD: Miễn phí Up Size (M / L), Tặng 1 Topping..."
+                className="w-full h-10 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-[#2563EB]"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="rew-pts" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Số điểm cần tích đủ
+                </label>
+                <input
+                  id="rew-pts"
+                  type="number"
+                  min={1}
+                  required
+                  value={rewPoints}
+                  onChange={(e) => setRewPoints(e.target.value)}
+                  className="w-full h-10 px-3 text-sm font-mono font-bold tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-[#2563EB]"
+                />
+              </div>
+              <div>
+                <label htmlFor="rew-type" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Loại ưu đãi
+                </label>
+                <select
+                  id="rew-type"
+                  value={rewType}
+                  onChange={(e) => setRewType(e.target.value as LoyaltyRewardType)}
+                  className="w-full h-10 px-2.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-[#2563EB]"
+                >
+                  <option value="free_upsize">Miễn phí Up Size (M / L)</option>
+                  <option value="free_topping">Tặng 1 Topping miễn phí</option>
+                  <option value="discount_amount">Giảm tiền mặt (VNĐ)</option>
+                  <option value="discount_percent">Giảm theo % hóa đơn</option>
+                  <option value="free_item">Tặng 1 món miễn phí</option>
+                </select>
+              </div>
+            </div>
+
+            {(rewType === 'discount_amount' || rewType === 'discount_percent') && (
+              <div>
+                <label htmlFor="rew-val" className="block text-xs font-semibold text-slate-700 mb-1">
+                  {rewType === 'discount_percent' ? 'Phần trăm giảm (%)' : 'Số tiền giảm trực tiếp (VNĐ)'}
+                </label>
+                <input
+                  id="rew-val"
+                  type="number"
+                  min={1}
+                  max={rewType === 'discount_percent' ? 100 : undefined}
+                  step={1}
+                  value={rewDiscountVal}
+                  onChange={(e) => setRewDiscountVal(e.target.value)}
+                  className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-[#2563EB]"
+                />
+              </div>
+            )}
+
+            {rewType !== 'discount_amount' && (
+              <div>
+                <label htmlFor="rew-max" className="block text-xs font-semibold text-slate-700 mb-1">
+                  {rewType === 'free_upsize'
+                    ? 'Miễn phí phụ thu size tối đa (VNĐ)'
+                    : rewType === 'free_topping'
+                      ? 'Giá topping tặng tối đa (VNĐ)'
+                      : rewType === 'free_item'
+                        ? 'Giá trị món tặng tối đa (VNĐ)'
+                        : 'Mức giảm tối đa (VNĐ — để 0 nếu không giới hạn)'}
+                </label>
+                <input
+                  id="rew-max"
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={rewMaxDiscount}
+                  onChange={(e) => setRewMaxDiscount(e.target.value)}
+                  className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-[#2563EB]"
+                />
+              </div>
+            )}
+
+            <div>
+              <label htmlFor="rew-desc" className="block text-xs font-semibold text-slate-700 mb-1">
+                Mô tả ngắn (tùy chọn)
+              </label>
+              <input
+                id="rew-desc"
+                type="text"
+                value={rewDesc}
+                onChange={(e) => setRewDesc(e.target.value)}
+                placeholder="VD: Áp dụng cho mọi ly size M hoặc L tại quầy"
+                className="w-full h-10 px-3 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-[#2563EB]"
+              />
+            </div>
+
+            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={rewActive}
+                onChange={(e) => setRewActive(e.target.checked)}
+                className="w-4 h-4 accent-[#0F172A] rounded"
+              />
+              <span>Hiển thị cho thu ngân đổi ngay khi thanh toán POS</span>
+            </label>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setRewardModalOpen(false)}
+                className="h-10 px-4 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="h-10 px-5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold disabled:opacity-60"
+              >
+                {busy ? 'Đang lưu...' : 'Lưu mốc ưu đãi'}
               </button>
             </div>
           </form>

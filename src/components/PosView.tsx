@@ -24,7 +24,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  DEFAULT_TOPPINGS,
   ICE_LEVELS,
   SALES_CHANNELS,
   SIZE_SURCHARGES,
@@ -51,7 +50,9 @@ import {
   computeMaxRedeemablePoints,
   computeOrderTotals,
   computeRecipeCogs,
+  computeToppingCogs,
   computeVietQrUrl,
+  evaluateLoyaltyReward,
   evaluatePromotionDiscount,
   formatElapsedMinutes,
   formatTimeShort,
@@ -63,6 +64,7 @@ import {
   resolveChannelCommissions,
   resolveLoyaltyConfig,
   resolveMenuItemPriceForChannel,
+  resolveStoreToppings,
 } from '../utils/posMath';
 import { ThermalReceiptModal } from './ThermalReceipt';
 
@@ -148,6 +150,7 @@ export function PosView({
   const [qaAddress, setQaAddress] = useState('');
   const [qaGroup, setQaGroup] = useState<CustomerGroup>('regular');
   const [pointsToRedeem, setPointsToRedeem] = useState<number>(0);
+  const [selectedLoyaltyRewardId, setSelectedLoyaltyRewardId] = useState<string | null>(null);
   const [debtNote, setDebtNote] = useState<string>('');
   const [qrImgError, setQrImgError] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -168,6 +171,16 @@ export function PosView({
   const loyaltyConfig = useMemo(
     () => resolveLoyaltyConfig(snapshot.store.loyaltyConfig),
     [snapshot.store.loyaltyConfig]
+  );
+
+  const storeToppings = useMemo(
+    () => resolveStoreToppings(snapshot.store.toppings),
+    [snapshot.store.toppings]
+  );
+
+  const availableStoreToppings = useMemo(
+    () => storeToppings.filter((t) => t.available),
+    [storeToppings]
   );
 
   const zones = useMemo(() => {
@@ -293,17 +306,42 @@ export function PosView({
     });
   }, [activeOrderItems, discountType, discountValue, channelCommissions, checkoutChannel]);
 
+  const payableBeforePoints = Math.max(0, prePointsTotals.subtotal - prePointsTotals.discountAmount);
+
+  const activeLoyaltyRewards = useMemo(
+    () =>
+      (loyaltyConfig.rewards || [])
+        .filter((r) => r.active)
+        .sort((a, b) => a.pointsRequired - b.pointsRequired),
+    [loyaltyConfig.rewards]
+  );
+
+  const loyaltyRewardEvaluations = useMemo(() => {
+    const pts = matchedCustomer?.points || 0;
+    return activeLoyaltyRewards.map((rule) => ({
+      rule,
+      evalRes: evaluateLoyaltyReward(rule, pts, activeOrderItems, payableBeforePoints),
+    }));
+  }, [activeLoyaltyRewards, matchedCustomer?.points, activeOrderItems, payableBeforePoints]);
+
+  const appliedLoyaltyRewardEntry = useMemo(() => {
+    if (!selectedLoyaltyRewardId || !loyaltyConfig.enabled || !matchedCustomer) return null;
+    const found = loyaltyRewardEvaluations.find((e) => e.rule.id === selectedLoyaltyRewardId);
+    if (!found || !found.evalRes.eligible) return null;
+    return found;
+  }, [selectedLoyaltyRewardId, loyaltyConfig.enabled, matchedCustomer, loyaltyRewardEvaluations]);
+
   const maxRedeem = useMemo(() => {
     const available = matchedCustomer?.points || 0;
-    return computeMaxRedeemablePoints(
-      available,
-      Math.max(0, prePointsTotals.subtotal - prePointsTotals.discountAmount),
-      loyaltyConfig
-    );
-  }, [matchedCustomer, prePointsTotals.subtotal, prePointsTotals.discountAmount, loyaltyConfig]);
+    return computeMaxRedeemablePoints(available, payableBeforePoints, loyaltyConfig);
+  }, [matchedCustomer, payableBeforePoints, loyaltyConfig]);
 
-  const effectivePointsRedeemed = Math.min(Math.max(0, Math.floor(pointsToRedeem)), maxRedeem.maxPoints);
-  const pointsDiscountVnd = effectivePointsRedeemed * loyaltyConfig.pointRedeemValue;
+  const effectivePointsRedeemed = appliedLoyaltyRewardEntry
+    ? appliedLoyaltyRewardEntry.evalRes.pointsCost
+    : Math.min(Math.max(0, Math.floor(pointsToRedeem)), maxRedeem.maxPoints);
+  const pointsDiscountVnd = appliedLoyaltyRewardEntry
+    ? appliedLoyaltyRewardEntry.evalRes.discountAmount
+    : effectivePointsRedeemed * loyaltyConfig.pointRedeemValue;
 
   const liveCheckoutTotals = useMemo(() => {
     return computeOrderTotals({
@@ -384,11 +422,17 @@ export function PosView({
         customizingItem.isDrink,
         optToppings
       );
-      const { cogs: unitCogs } = computeRecipeCogs(
+      const { cogs: baseCogs } = computeRecipeCogs(
         customizingItem,
         snapshot.ingredients,
         snapshot.menuItems
       );
+      const toppingCogs = optToppings.reduce((sum, sel) => {
+        const def = storeToppings.find((t) => t.id === sel.id);
+        if (!def || !def.recipe || def.recipe.length === 0) return sum;
+        return sum + computeToppingCogs(def, snapshot.ingredients).cogs;
+      }, 0);
+      const unitCogs = baseCogs + toppingCogs;
 
       await dopiBackend.addOrderItem(snapshot.store.id, {
         tableId: selectedTable.id,
@@ -486,6 +530,7 @@ export function PosView({
     setOrderNote(activeOrder.orderNote || '');
     setQuickAddCusOpen(false);
     setPointsToRedeem(0);
+    setSelectedLoyaltyRewardId(null);
     setDebtNote('');
     setQrImgError(false);
     setCheckoutOpen(true);
@@ -608,6 +653,8 @@ export function PosView({
         orderNote: orderNote.trim() || undefined,
         pointsRedeemed: effectivePointsRedeemed,
         pointsDiscount: pointsDiscountVnd,
+        loyaltyRewardId: appliedLoyaltyRewardEntry?.rule.id,
+        loyaltyRewardName: appliedLoyaltyRewardEntry?.rule.name,
         debtNote: debtNote.trim() || undefined,
         actor: session,
       });
@@ -1617,37 +1664,43 @@ export function PosView({
                   {/* Toppings */}
                   <div>
                     <p className="text-xs font-semibold text-slate-700 mb-2">Topping cộng thêm</p>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {DEFAULT_TOPPINGS.map((top) => {
-                        const checked = optToppings.some((t) => t.id === top.id);
-                        return (
-                          <button
-                            key={top.id}
-                            type="button"
-                            onClick={() => toggleTopping(top)}
-                            className={`flex items-center justify-between px-3 py-2.5 rounded-lg border text-xs font-semibold transition-colors ${
-                              checked
-                                ? 'border-[#2563EB] bg-blue-50 text-[#2563EB]'
-                                : 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                            }`}
-                          >
-                            <span className="flex items-center gap-2">
-                              <span
-                                className={`w-4 h-4 rounded flex items-center justify-center border ${
-                                  checked
-                                    ? 'bg-[#2563EB] border-[#2563EB] text-white'
-                                    : 'border-slate-300 bg-white'
-                                }`}
-                              >
-                                {checked && <Check className="w-3 h-3" />}
+                    {availableStoreToppings.length === 0 ? (
+                      <p className="text-[11px] text-[#64748B] bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                        Quán chưa bật topping nào (có thể thêm tại mục Thực đơn → Topping).
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {availableStoreToppings.map((top) => {
+                          const checked = optToppings.some((t) => t.id === top.id);
+                          return (
+                            <button
+                              key={top.id}
+                              type="button"
+                              onClick={() => toggleTopping({ id: top.id, name: top.name, price: top.price })}
+                              className={`flex items-center justify-between px-3 py-2.5 rounded-lg border text-xs font-semibold transition-colors ${
+                                checked
+                                  ? 'border-[#2563EB] bg-blue-50 text-[#2563EB]'
+                                  : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              <span className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                                    checked
+                                      ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                                      : 'border-slate-300 bg-white'
+                                  }`}
+                                >
+                                  {checked && <Check className="w-3 h-3" />}
+                                </span>
+                                <span className="truncate">{top.name}</span>
                               </span>
-                              <span>{top.name}</span>
-                            </span>
-                            <span className="font-mono tabular-nums">+{formatVnd(top.price)}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                              <span className="font-mono tabular-nums shrink-0 ml-2">+{formatVnd(top.price)}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 </>
               )}
@@ -2019,6 +2072,7 @@ export function PosView({
                               setCustomerPhone(c.phone);
                               setCustomerSearch('');
                               setPointsToRedeem(0);
+                              setSelectedLoyaltyRewardId(null);
                             }}
                             className="w-full px-3 py-2 text-left text-xs hover:bg-slate-50 flex items-center justify-between gap-2"
                           >
@@ -2044,6 +2098,7 @@ export function PosView({
                         setCustomerPhone(e.target.value);
                         setSelectedCustomerId(undefined);
                         setPointsToRedeem(0);
+                        setSelectedLoyaltyRewardId(null);
                       }}
                       placeholder="SĐT khách..."
                       className="h-9 px-3 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#2563EB]"
@@ -2059,27 +2114,83 @@ export function PosView({
                   </div>
 
                   {matchedCustomer && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
-                      <span className="text-slate-700">
-                        <strong>{matchedCustomer.name}</strong> · Hiện có{' '}
-                        <strong className="font-mono tabular-nums text-[#2563EB]">{matchedCustomer.points} điểm</strong>
-                      </span>
-                      {loyaltyConfig.enabled && maxRedeem.maxPoints > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPointsToRedeem((cur) => (cur > 0 ? 0 : maxRedeem.maxPoints))
-                          }
-                          className={`px-2.5 py-1 rounded-lg font-semibold tabular-nums transition-colors ${
-                            effectivePointsRedeemed > 0
-                              ? 'bg-[#059669] text-white'
-                              : 'bg-[#0F172A] text-white hover:bg-slate-800'
-                          }`}
-                        >
-                          {effectivePointsRedeemed > 0
-                            ? `Đang trừ ${effectivePointsRedeemed}đ (-${formatVnd(pointsDiscountVnd)})`
-                            : `Đổi ${maxRedeem.maxPoints}đ (-${formatVnd(maxRedeem.maxDiscountVnd)})`}
-                        </button>
+                    <div className="space-y-2 pt-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="text-slate-700">
+                          <strong>{matchedCustomer.name}</strong> · Hiện có{' '}
+                          <strong className="font-mono tabular-nums text-[#2563EB]">{matchedCustomer.points} điểm</strong>
+                        </span>
+                        {loyaltyConfig.enabled && maxRedeem.maxPoints > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedLoyaltyRewardId(null);
+                              setPointsToRedeem((cur) => (cur > 0 ? 0 : maxRedeem.maxPoints));
+                            }}
+                            className={`px-2.5 py-1 rounded-lg font-semibold tabular-nums transition-colors ${
+                              !appliedLoyaltyRewardEntry && effectivePointsRedeemed > 0
+                                ? 'bg-[#059669] text-white'
+                                : 'bg-[#0F172A] text-white hover:bg-slate-800'
+                            }`}
+                          >
+                            {!appliedLoyaltyRewardEntry && effectivePointsRedeemed > 0
+                              ? `Đang trừ ${effectivePointsRedeemed}đ (-${formatVnd(pointsDiscountVnd)})`
+                              : `Đổi tiền mặt ${maxRedeem.maxPoints}đ (-${formatVnd(maxRedeem.maxDiscountVnd)})`}
+                          </button>
+                        )}
+                      </div>
+
+                      {loyaltyConfig.enabled && loyaltyRewardEvaluations.length > 0 && (
+                        <div className="space-y-1.5">
+                          <p className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B]">
+                            Đổi mốc ưu đãi tích điểm
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                            {loyaltyRewardEvaluations.map(({ rule, evalRes }) => {
+                              const isSelected = appliedLoyaltyRewardEntry?.rule.id === rule.id;
+                              return (
+                                <button
+                                  key={rule.id}
+                                  type="button"
+                                  disabled={!evalRes.eligible}
+                                  onClick={() => {
+                                    setPointsToRedeem(0);
+                                    setSelectedLoyaltyRewardId((cur) => (cur === rule.id ? null : rule.id));
+                                  }}
+                                  className={`text-left px-2.5 py-2 rounded-lg border text-[11px] transition-colors ${
+                                    isSelected
+                                      ? 'border-[#059669] bg-[#ECFDF5] text-[#059669]'
+                                      : evalRes.eligible
+                                        ? 'border-blue-200 bg-white hover:bg-blue-50/70 text-[#0F172A]'
+                                        : 'border-slate-200 bg-slate-50 text-slate-400 cursor-not-allowed'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <span className="font-bold truncate">{rule.name}</span>
+                                    <span className="font-mono font-bold tabular-nums shrink-0">
+                                      {rule.pointsRequired}đ
+                                    </span>
+                                  </div>
+                                  <p
+                                    className={`text-[10px] mt-0.5 truncate ${
+                                      isSelected
+                                        ? 'text-[#059669] font-semibold'
+                                        : evalRes.eligible
+                                          ? 'text-[#2563EB] font-semibold'
+                                          : 'text-slate-400'
+                                    }`}
+                                  >
+                                    {evalRes.eligible
+                                      ? isSelected
+                                        ? `Đang áp dụng (-${formatVnd(evalRes.discountAmount)})`
+                                        : `Áp dụng giảm -${formatVnd(evalRes.discountAmount)}`
+                                      : evalRes.reason}
+                                  </p>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
                       )}
                     </div>
                   )}
@@ -2110,7 +2221,11 @@ export function PosView({
                   )}
                   {liveCheckoutTotals.pointsDiscount > 0 && (
                     <div className="flex justify-between text-[#64748B]">
-                      <span>Đổi điểm ({effectivePointsRedeemed} điểm)</span>
+                      <span>
+                        {appliedLoyaltyRewardEntry
+                          ? `Ưu đãi: ${appliedLoyaltyRewardEntry.rule.name} (${effectivePointsRedeemed} điểm)`
+                          : `Đổi điểm (${effectivePointsRedeemed} điểm)`}
+                      </span>
                       <span className="font-mono tabular-nums text-[#059669]">
                         -{formatVnd(liveCheckoutTotals.pointsDiscount)}
                       </span>

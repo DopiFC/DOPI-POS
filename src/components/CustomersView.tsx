@@ -16,7 +16,13 @@ import {
 } from 'lucide-react';
 import { dopiBackend } from '../services/backend';
 import type { CustomerGroup, CustomerProfile, Order, OrderItem, StoreSnapshot } from '../types/pos';
-import { formatDateTime, formatVnd, generateNextCode, normalizePhone } from '../utils/posMath';
+import {
+  formatDateTime,
+  formatVnd,
+  generateNextCode,
+  normalizePhone,
+  resolveLoyaltyConfig,
+} from '../utils/posMath';
 import { ThermalReceiptModal } from './ThermalReceipt';
 
 interface CustomersViewProps {
@@ -57,6 +63,12 @@ export function CustomersView({ snapshot, onNotify }: CustomersViewProps) {
   // Detail modal + invoice preview
   const [detailCustomer, setDetailCustomer] = useState<CustomerProfile | null>(null);
   const [receiptData, setReceiptData] = useState<{ order: Order; items: OrderItem[] } | null>(null);
+
+  const activeLoyaltyRewards = useMemo(() => {
+    const cfg = resolveLoyaltyConfig(snapshot.store.loyaltyConfig);
+    if (!cfg.enabled) return [];
+    return (cfg.rewards || []).filter((r) => r.active).sort((a, b) => a.pointsRequired - b.pointsRequired);
+  }, [snapshot.store.loyaltyConfig]);
 
   // Enrich each customer with live orders & unpaid debts
   const enrichedCustomers = useMemo(() => {
@@ -350,7 +362,17 @@ export function CustomersView({ snapshot, onNotify }: CustomersViewProps) {
                           {formatVnd(entry.totalSpent)}
                         </td>
                         <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold text-[#2563EB]">
-                          {c.points || 0} đ
+                          <div>{c.points || 0} điểm</div>
+                          {(() => {
+                            const unlocked = activeLoyaltyRewards.filter((r) => (c.points || 0) >= r.pointsRequired);
+                            if (unlocked.length === 0) return null;
+                            const top = unlocked[unlocked.length - 1];
+                            return (
+                              <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-[#ECFDF5] text-[#059669] font-sans text-[10px] font-semibold">
+                                Đủ đổi: {top.name}
+                              </span>
+                            );
+                          })()}
                         </td>
                         <td className="py-3.5 px-4 text-right font-mono tabular-nums font-bold">
                           {entry.unpaidDebt > 0 ? (
@@ -463,6 +485,15 @@ export function CustomersView({ snapshot, onNotify }: CustomersViewProps) {
                     <div>
                       <p className="text-[10px] text-[#64748B]">Điểm tích lũy</p>
                       <p className="font-mono font-bold tabular-nums text-[#2563EB]">{c.points || 0} điểm</p>
+                      {(() => {
+                        const unlocked = activeLoyaltyRewards.filter((r) => (c.points || 0) >= r.pointsRequired);
+                        if (unlocked.length === 0) return null;
+                        return (
+                          <p className="text-[10px] font-semibold text-[#059669] truncate">
+                            Đủ đổi {unlocked.length} ưu đãi
+                          </p>
+                        );
+                      })()}
                     </div>
                     <div className="text-right">
                       <p className="text-[10px] text-[#64748B]">Công nợ</p>

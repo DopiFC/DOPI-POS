@@ -59,6 +59,7 @@ import {
   resolveChannelCommissions,
   resolveLoyaltyConfig,
   resolveMenuItemPriceForChannel,
+  resolveStoreToppings,
 } from '../utils/posMath';
 import type {
   AddOrderItemPayload,
@@ -111,6 +112,7 @@ function normalizeSnapshot(snap: StoreSnapshot): StoreSnapshot {
       storeCode: snap.store.storeCode || generateStoreCode(),
       channelCommissions: resolveChannelCommissions(snap.store.channelCommissions),
       loyaltyConfig: resolveLoyaltyConfig(snap.store.loyaltyConfig),
+      toppings: resolveStoreToppings(snap.store.toppings),
     },
     promotions: snap.promotions || [],
     customers: snap.customers || [],
@@ -529,13 +531,19 @@ class LocalRealtimeBackend implements DopiBackend {
         | 'bank'
         | 'channelCommissions'
         | 'loyaltyConfig'
+        | 'toppings'
       >
     >
   ): Promise<void> {
     const db = readDb();
     const snap = db.stores[storeId];
     if (!snap) return;
-    snap.store = { ...snap.store, ...patch };
+    snap.store = {
+      ...snap.store,
+      ...patch,
+      ...(patch.toppings !== undefined ? { toppings: resolveStoreToppings(patch.toppings) } : {}),
+      ...(patch.loyaltyConfig !== undefined ? { loyaltyConfig: resolveLoyaltyConfig(patch.loyaltyConfig) } : {}),
+    };
     this.writeDb(db);
   }
 
@@ -919,6 +927,8 @@ class LocalRealtimeBackend implements DopiBackend {
     order.pointsRedeemed = pointsRedeemed || undefined;
     order.pointsDiscount = totals.pointsDiscount || undefined;
     order.pointsEarned = pointsEarned || undefined;
+    order.loyaltyRewardId = payload.loyaltyRewardId || undefined;
+    order.loyaltyRewardName = payload.loyaltyRewardName || undefined;
     order.customerId = payload.customerId || normCustPhone || undefined;
     order.customerPhone = normCustPhone || undefined;
     order.customerName = payload.customerName?.trim() || undefined;
@@ -970,7 +980,8 @@ class LocalRealtimeBackend implements DopiBackend {
       table.openedAt = null;
     }
 
-    const deductions = computeStockDeductions(items, snap.menuItems);
+    const storeToppings = resolveStoreToppings(snap.store.toppings);
+    const deductions = computeStockDeductions(items, snap.menuItems, storeToppings);
     for (const ing of snap.ingredients) {
       const used = deductions[ing.id];
       if (used && used > 0) {
@@ -1268,7 +1279,8 @@ class LocalRealtimeBackend implements DopiBackend {
       }
 
       const items = snap.orderItems.filter((it) => it.orderId === orderId);
-      const deductions = computeStockDeductions(items, snap.menuItems);
+      const storeToppings = resolveStoreToppings(snap.store.toppings);
+      const deductions = computeStockDeductions(items, snap.menuItems, storeToppings);
       for (const ing of snap.ingredients) {
         const used = deductions[ing.id];
         if (used && used > 0) {

@@ -16,7 +16,9 @@
         "trialEndsAt": { "type": "number" },
         "licenseEndsAt": { "type": "number" },
         "planLabel": { "type": "string", "maxLength": 80 },
-        "logoBase64": { "type": "string", "maxLength": 120000 }
+        "logoBase64": { "type": "string", "maxLength": 120000 },
+        "toppings": { "type": "array", "description": "Customizable store toppings with ingredient recipes" },
+        "loyaltyConfig": { "type": "object", "description": "Loyalty point rates and configurable milestone rewards" }
       },
       "required": ["id", "name", "ownerUid", "ownerEmail", "createdAt", "trialEndsAt"]
     },
@@ -89,6 +91,8 @@
         "paymentMethod": { "type": "string", "enum": ["cash", "transfer", "mixed", "debt"] },
         "orderType": { "type": "string", "enum": ["pos", "online"] },
         "customerId": { "type": "string", "maxLength": 40 },
+        "loyaltyRewardId": { "type": "string", "maxLength": 64 },
+        "loyaltyRewardName": { "type": "string", "maxLength": 120 },
         "orderNote": { "type": "string", "maxLength": 300 },
         "createdAt": { "type": "number" },
         "paidAt": { "type": "number" }

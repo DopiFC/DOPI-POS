@@ -52,8 +52,16 @@ export default defineConfig(() => {
       },
     },
     server: {
+      host: true,
+      port: 3000,
+      allowedHosts: true as const,
       hmr: process.env.DISABLE_HMR !== 'true',
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+    },
+    preview: {
+      host: true,
+      port: 3000,
+      allowedHosts: true as const,
     },
   };
 });

@@ -65,6 +65,8 @@ export interface CheckoutOrderPayload {
   orderNote?: string;
   pointsRedeemed?: number;
   pointsDiscount?: number;
+  loyaltyRewardId?: string;
+  loyaltyRewardName?: string;
   debtNote?: string;
   actor: AuthSession;
 }
@@ -162,6 +164,7 @@ export interface DopiBackend {
         | 'bank'
         | 'channelCommissions'
         | 'loyaltyConfig'
+        | 'toppings'
       >
     >
   ): Promise<void>;

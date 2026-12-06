@@ -98,6 +98,7 @@ import {
   resolveChannelCommissions,
   resolveLoyaltyConfig,
   resolveMenuItemPriceForChannel,
+  resolveStoreToppings,
 } from '../utils/posMath';
 import type {
   AddOrderItemPayload,
@@ -810,6 +811,7 @@ class FirebaseBackend implements DopiBackend {
           ...store,
           channelCommissions: resolveChannelCommissions(store.channelCommissions),
           loyaltyConfig: resolveLoyaltyConfig(store.loyaltyConfig),
+          toppings: resolveStoreToppings(store.toppings),
         },
         tables: [...tables].sort((a, b) => a.name.localeCompare(b.name, 'vi')),
         menuItems: [...menuItems],
@@ -1033,16 +1035,25 @@ class FirebaseBackend implements DopiBackend {
         | 'bank'
         | 'channelCommissions'
         | 'loyaltyConfig'
+        | 'toppings'
       >
     >
   ): Promise<void> {
     const { db } = this.ensureInit();
     try {
       const storeRef = doc(db, 'stores', storeId);
-      const cleanPatch = Object.fromEntries(
-        Object.entries(patch).filter(([, v]) => v !== undefined)
-      );
-      await updateDoc(storeRef, cleanPatch);
+      const normalizedPatch: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === undefined) continue;
+        if (k === 'toppings' && Array.isArray(v)) {
+          normalizedPatch[k] = resolveStoreToppings(v as StoreProfile['toppings']);
+        } else if (k === 'loyaltyConfig' && v && typeof v === 'object') {
+          normalizedPatch[k] = resolveLoyaltyConfig(v as StoreProfile['loyaltyConfig']);
+        } else {
+          normalizedPatch[k] = v;
+        }
+      }
+      await updateDoc(storeRef, normalizedPatch);
       if (patch.name) {
         const snap = await getDoc(storeRef);
         const store = snap.data() as StoreProfile | undefined;
@@ -1487,6 +1498,8 @@ class FirebaseBackend implements DopiBackend {
         pointsRedeemed: pointsRedeemed || undefined,
         pointsDiscount: totals.pointsDiscount || undefined,
         pointsEarned: pointsEarned || undefined,
+        loyaltyRewardId: payload.loyaltyRewardId || undefined,
+        loyaltyRewardName: payload.loyaltyRewardName || undefined,
         customerId: payload.customerId || normCustPhone || undefined,
         customerPhone: normCustPhone || undefined,
         customerName: payload.customerName?.trim() || undefined,
@@ -1587,7 +1600,8 @@ class FirebaseBackend implements DopiBackend {
         getDocs(query(collection(db, 'stores', storeId, 'shifts'), where('status', '==', 'open'))),
       ]);
 
-      const deductions = computeStockDeductions(items, menuItems);
+      const storeToppings = resolveStoreToppings(storeProfile?.toppings);
+      const deductions = computeStockDeductions(items, menuItems, storeToppings);
       ingSnap.docs.forEach((d) => {
         const ing = d.data() as Ingredient;
         const used = deductions[ing.id];
@@ -1931,7 +1945,8 @@ class FirebaseBackend implements DopiBackend {
           getDocs(collection(db, 'stores', storeId, 'ingredients')),
           getDocs(query(collection(db, 'stores', storeId, 'shifts'), where('status', '==', 'open'))),
         ]);
-        const deductions = computeStockDeductions(items, menuItems);
+        const storeToppings = resolveStoreToppings(storeProfile?.toppings);
+        const deductions = computeStockDeductions(items, menuItems, storeToppings);
         ingSnap.docs.forEach((d) => {
           const ing = d.data() as Ingredient;
           const used = deductions[ing.id];

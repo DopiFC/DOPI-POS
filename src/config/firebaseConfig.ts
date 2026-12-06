@@ -1,5 +1,10 @@
-import firebaseAppletConfig from '../../firebase-applet-config.json';
-import type { ChannelCommissionConfig, LoyaltyConfig, SalesChannel } from '../types/pos';
+import type {
+  ChannelCommissionConfig,
+  LoyaltyConfig,
+  LoyaltyRewardRule,
+  SalesChannel,
+  ToppingOption,
+} from '../types/pos';
 
 export interface FirebaseWebConfig {
   apiKey: string;
@@ -65,10 +70,23 @@ export function resolveFirebaseConfig(
   };
 }
 
-const localAppletConfig: Partial<FirebaseWebConfig> =
-  firebaseAppletConfig && typeof firebaseAppletConfig === 'object'
-    ? (firebaseAppletConfig as Partial<FirebaseWebConfig>)
-    : {};
+function loadLocalAppletConfig(): Partial<FirebaseWebConfig> {
+  try {
+    // Vite statically expands import.meta.glob at build/dev time; returns {} safely if the gitignored file is absent
+    const modules = import.meta.glob('../../firebase-applet-config.json', { eager: true }) as Record<
+      string,
+      { default?: Partial<FirebaseWebConfig> } | Partial<FirebaseWebConfig>
+    >;
+    const first = Object.values(modules)[0];
+    if (!first || typeof first !== 'object') return {};
+    const cfg = 'default' in first && first.default && typeof first.default === 'object' ? first.default : first;
+    return cfg as Partial<FirebaseWebConfig>;
+  } catch {
+    return {};
+  }
+}
+
+const localAppletConfig: Partial<FirebaseWebConfig> = loadLocalAppletConfig();
 
 const runtimeEnv: EnvRecord =
   typeof import.meta !== 'undefined' && import.meta.env
@@ -174,6 +192,12 @@ export const DEFAULT_TOPPINGS = [
   { id: 'top_shot', name: 'Thêm shot Espresso', price: 12000 },
 ];
 
+export const DEFAULT_STORE_TOPPINGS: ToppingOption[] = DEFAULT_TOPPINGS.map((t) => ({
+  ...t,
+  available: true,
+  recipe: [],
+}));
+
 export const SIZE_SURCHARGES: Record<'S' | 'M' | 'L', number> = {
   S: 0,
   M: 5000,
@@ -208,8 +232,39 @@ export const DEFAULT_CHANNEL_COMMISSIONS: ChannelCommissionConfig = {
   befood: 20,
 };
 
+export const DEFAULT_LOYALTY_REWARDS: LoyaltyRewardRule[] = [
+  {
+    id: 'rew_upsize',
+    name: 'Miễn phí Up Size (M / L)',
+    pointsRequired: 10,
+    rewardType: 'free_upsize',
+    maxDiscountVnd: 10000,
+    description: 'Đổi 10 điểm miễn phí phụ thu nâng size cho 1 ly',
+    active: true,
+  },
+  {
+    id: 'rew_topping',
+    name: 'Tặng 1 Topping bất kỳ',
+    pointsRequired: 15,
+    rewardType: 'free_topping',
+    maxDiscountVnd: 12000,
+    description: 'Đổi 15 điểm tặng ngay 1 phần topping yêu thích',
+    active: true,
+  },
+  {
+    id: 'rew_voucher',
+    name: 'Giảm 25.000đ hóa đơn',
+    pointsRequired: 25,
+    rewardType: 'discount_amount',
+    discountValue: 25000,
+    description: 'Đổi 25 điểm trừ thẳng 25.000đ vào tổng đơn',
+    active: true,
+  },
+];
+
 export const DEFAULT_LOYALTY_CONFIG: LoyaltyConfig = {
   enabled: true,
   vndPerPoint: 10000,
   pointRedeemValue: 1000,
+  rewards: DEFAULT_LOYALTY_REWARDS,
 };

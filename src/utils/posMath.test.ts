@@ -20,7 +20,9 @@ import {
   computeStaffSalesLeaderboard,
   computeStockDeductions,
   computeStoreLicenseState,
+  computeToppingCogs,
   computeVietQrUrl,
+  evaluateLoyaltyReward,
   evaluatePromotionDiscount,
   extendLicenseExpiry,
   formatInvoiceAmount,
@@ -30,7 +32,9 @@ import {
   normalizeStoreCode,
   numberToVietnameseWords,
   parseCustomerMessage,
+  resolveLoyaltyConfig,
   resolveMenuItemPriceForChannel,
+  resolveStoreToppings,
   suggestPartnerChannelPrice,
 } from './posMath';
 import {
@@ -578,9 +582,176 @@ test('resolveFirebaseConfig prioritizes VITE env vars and VITE_FIREBASE_CONFIG_J
   );
   assert.equal(isFirebaseConfigured(fromFallback), true);
   assert.equal(fromFallback.apiKey, 'local-key');
-
-  assert.equal(isFirebaseConfigured(firebaseConfig), true);
-  assert.equal(firebaseConfig.firestoreDatabaseId, 'ai-studio-dopipos-8e9e3a01-8833-4b3f-a4b4-29686b6f3247');
+  assert.equal(typeof isFirebaseConfigured(firebaseConfig), 'boolean');
 });
+
+test('customizable toppings: fallback, recipe COGS, and automatic inventory stock deductions', () => {
+  // Undefined falls back to 5 default toppings; explicit [] stays empty
+  const defaults = resolveStoreToppings(undefined);
+  assert.equal(defaults.length, 5);
+  assert.equal(defaults[0].available, true);
+  assert.deepEqual(resolveStoreToppings([]), []);
+
+  const ingredients = [
+    {
+      id: 'ing_boba',
+      name: 'Trân châu sống',
+      baseUnit: 'g',
+      purchaseUnit: 'kg',
+      conversionRate: 1000,
+      lastImportPrice: 60000, // 60đ/g
+      currentStock: 2000,
+      minThreshold: 500,
+      history: [],
+    },
+    {
+      id: 'ing_tea',
+      name: 'Trà đen',
+      baseUnit: 'g',
+      purchaseUnit: 'kg',
+      conversionRate: 1000,
+      lastImportPrice: 200000,
+      currentStock: 1000,
+      minThreshold: 200,
+      history: [],
+    },
+  ];
+
+  const bobaTopping = {
+    id: 'top_boba_custom',
+    name: 'Trân châu đường đen',
+    price: 10000,
+    available: true,
+    recipe: [{ ingredientId: 'ing_boba', quantity: 40 }], // 40g * 60đ = 2400đ
+  };
+
+  const cogs = computeToppingCogs(bobaTopping, ingredients);
+  assert.equal(cogs.cogs, 2400);
+  assert.equal(cogs.grossProfit, 7600);
+  assert.equal(cogs.isHighCost, false);
+
+  const deductions = computeStockDeductions(
+    [
+      {
+        menuItemId: 'm_ts',
+        quantity: 2,
+        status: 'active',
+        toppings: [{ id: 'top_boba_custom', name: 'Trân châu đường đen', price: 10000 }],
+      },
+      {
+        menuItemId: 'm_ts',
+        quantity: 1,
+        status: 'cancelled',
+        toppings: [{ id: 'top_boba_custom', name: 'Trân châu đường đen', price: 10000 }],
+      },
+    ],
+    [{ id: 'm_ts', recipe: [{ ingredientId: 'ing_tea', quantity: 10 }] }],
+    [bobaTopping]
+  );
+
+  // 2 active drinks -> 20g tea + 80g boba; cancelled item ignored
+  assert.equal(deductions.ing_tea, 20);
+  assert.equal(deductions.ing_boba, 80);
+});
+
+test('configurable loyalty reward milestones evaluate Free Up Size, Free Topping, Voucher, Percent, and Free Item accurately', () => {
+  const cfg = resolveLoyaltyConfig(undefined);
+  assert.ok(cfg.rewards && cfg.rewards.length >= 3);
+  assert.equal(cfg.rewards[0].rewardType, 'free_upsize');
+
+  const cartItems = [
+    {
+      size: 'L' as const,
+      unitPrice: 45000,
+      quantity: 1,
+      status: 'active' as const,
+      toppings: [{ id: 'top_cheese', name: 'Kem cheese', price: 10000 }],
+    },
+    {
+      size: 'S' as const,
+      unitPrice: 25000,
+      quantity: 1,
+      status: 'active' as const,
+      toppings: [],
+    },
+  ];
+
+  // 1. Free Up Size on Size L -> 10,000đ discount
+  const upsizeOk = evaluateLoyaltyReward(
+    { id: 'r1', name: 'Free Up Size', pointsRequired: 10, rewardType: 'free_upsize', maxDiscountVnd: 10000, active: true },
+    15,
+    cartItems,
+    70000
+  );
+  assert.equal(upsizeOk.eligible, true);
+  assert.equal(upsizeOk.discountAmount, 10000);
+  assert.equal(upsizeOk.pointsCost, 10);
+
+  // Free Up Size when cart only has Size S -> ineligible with clear reason
+  const upsizeNoML = evaluateLoyaltyReward(
+    { id: 'r1', name: 'Free Up Size', pointsRequired: 10, rewardType: 'free_upsize', maxDiscountVnd: 10000, active: true },
+    15,
+    [{ size: 'S', unitPrice: 25000, quantity: 1, status: 'active', toppings: [] }],
+    25000
+  );
+  assert.equal(upsizeNoML.eligible, false);
+  assert.ok(upsizeNoML.reason?.includes('Size M/L'));
+
+  // 2. Free Topping -> 10,000đ discount
+  const toppingOk = evaluateLoyaltyReward(
+    { id: 'r2', name: 'Free Topping', pointsRequired: 12, rewardType: 'free_topping', maxDiscountVnd: 12000, active: true },
+    12,
+    cartItems,
+    70000
+  );
+  assert.equal(toppingOk.eligible, true);
+  assert.equal(toppingOk.discountAmount, 10000);
+
+  // 3. Insufficient points
+  const notEnoughPts = evaluateLoyaltyReward(
+    { id: 'r3', name: 'Giảm 25k', pointsRequired: 25, rewardType: 'discount_amount', discountValue: 25000, active: true },
+    18,
+    cartItems,
+    70000
+  );
+  assert.equal(notEnoughPts.eligible, false);
+  assert.ok(notEnoughPts.reason?.includes('7 điểm'));
+
+  // 4. Percent discount with max cap
+  const pctCapped = evaluateLoyaltyReward(
+    {
+      id: 'r4',
+      name: 'Giảm 30% (tối đa 15k)',
+      pointsRequired: 20,
+      rewardType: 'discount_percent',
+      discountValue: 30,
+      maxDiscountVnd: 15000,
+      active: true,
+    },
+    30,
+    cartItems,
+    70000
+  );
+  assert.equal(pctCapped.eligible, true);
+  assert.equal(pctCapped.discountAmount, 15000);
+
+  // 5. Free Item capped at 35,000đ
+  const freeItem = evaluateLoyaltyReward(
+    {
+      id: 'r5',
+      name: 'Tặng 1 ly miễn phí',
+      pointsRequired: 40,
+      rewardType: 'free_item',
+      maxDiscountVnd: 35000,
+      active: true,
+    },
+    45,
+    cartItems,
+    70000
+  );
+  assert.equal(freeItem.eligible, true);
+  assert.equal(freeItem.discountAmount, 35000);
+});
+
 
 

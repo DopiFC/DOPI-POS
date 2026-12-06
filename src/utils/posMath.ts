@@ -1,6 +1,8 @@
 import {
   DEFAULT_CHANNEL_COMMISSIONS,
   DEFAULT_LOYALTY_CONFIG,
+  DEFAULT_LOYALTY_REWARDS,
+  DEFAULT_STORE_TOPPINGS,
   SALES_CHANNELS,
   SIZE_SURCHARGES,
 } from '../config/firebaseConfig';
@@ -10,6 +12,7 @@ import type {
   ChannelCommissionConfig,
   Ingredient,
   LoyaltyConfig,
+  LoyaltyRewardRule,
   MenuItem,
   Order,
   OrderItem,
@@ -18,6 +21,7 @@ import type {
   SalesChannel,
   SelectedTopping,
   StoreProfile,
+  ToppingOption,
 } from '../types/pos';
 
 export function formatVnd(amount: number): string {
@@ -95,11 +99,52 @@ export function resolveChannelCommissions(config?: Partial<ChannelCommissionConf
 }
 
 export function resolveLoyaltyConfig(config?: Partial<LoyaltyConfig>): LoyaltyConfig {
+  const rawRewards = config?.rewards;
+  const normalizedRewards: LoyaltyRewardRule[] =
+    rawRewards === undefined
+      ? DEFAULT_LOYALTY_REWARDS.map((r) => ({ ...r }))
+      : rawRewards
+          .filter((r) => Boolean(r && r.id && r.name))
+          .map((r) => ({
+            id: String(r.id),
+            name: String(r.name).trim(),
+            pointsRequired: Math.max(1, Math.round(Number(r.pointsRequired) || 1)),
+            rewardType: r.rewardType || 'discount_amount',
+            ...(r.discountValue !== undefined ? { discountValue: Math.max(0, Math.round(Number(r.discountValue) || 0)) } : {}),
+            ...(r.maxDiscountVnd !== undefined ? { maxDiscountVnd: Math.max(0, Math.round(Number(r.maxDiscountVnd) || 0)) } : {}),
+            ...(r.description ? { description: String(r.description).trim() } : {}),
+            active: r.active !== false,
+          }));
+
   return {
     enabled: config?.enabled ?? DEFAULT_LOYALTY_CONFIG.enabled,
     vndPerPoint: Math.max(1000, Math.round(config?.vndPerPoint ?? DEFAULT_LOYALTY_CONFIG.vndPerPoint)),
     pointRedeemValue: Math.max(100, Math.round(config?.pointRedeemValue ?? DEFAULT_LOYALTY_CONFIG.pointRedeemValue)),
+    rewards: normalizedRewards,
   };
+}
+
+export function resolveStoreToppings(raw?: ToppingOption[] | null): ToppingOption[] {
+  if (raw === undefined || raw === null) {
+    return DEFAULT_STORE_TOPPINGS.map((t) => ({ ...t, recipe: [...t.recipe] }));
+  }
+  return raw
+    .filter((t) => Boolean(t && t.id && t.name))
+    .map((t) => ({
+      id: String(t.id),
+      name: String(t.name).trim(),
+      price: Math.max(0, Math.round(Number(t.price) || 0)),
+      available: t.available !== false,
+      recipe: Array.isArray(t.recipe)
+        ? t.recipe
+            .filter((line) => line && line.ingredientId && Number(line.quantity) > 0)
+            .map((line) => ({
+              ingredientId: String(line.ingredientId),
+              quantity: Number(line.quantity),
+            }))
+        : [],
+      ...(t.note ? { note: String(t.note).trim() } : {}),
+    }));
 }
 
 /**
@@ -267,6 +312,110 @@ export function computeMaxRedeemablePoints(
   };
 }
 
+export interface LoyaltyRewardEvalResult {
+  eligible: boolean;
+  discountAmount: number;
+  pointsCost: number;
+  reason?: string;
+}
+
+export function evaluateLoyaltyReward(
+  rule: LoyaltyRewardRule,
+  availablePoints: number,
+  activeOrderItems: Pick<OrderItem, 'size' | 'unitPrice' | 'quantity' | 'toppings' | 'status' | 'kdsStatus'>[],
+  payableBeforePoints: number
+): LoyaltyRewardEvalResult {
+  const cost = Math.max(1, Math.round(rule.pointsRequired || 1));
+  if (!rule.active) {
+    return { eligible: false, discountAmount: 0, pointsCost: cost, reason: 'Ưu đãi đang tạm tắt' };
+  }
+  const safePts = Math.floor(Math.max(0, Number.isFinite(availablePoints) ? availablePoints : 0));
+  if (safePts < cost) {
+    return {
+      eligible: false,
+      discountAmount: 0,
+      pointsCost: cost,
+      reason: `Cần thêm ${cost - safePts} điểm`,
+    };
+  }
+  const safePayable = Math.max(0, Math.round(Number.isFinite(payableBeforePoints) ? payableBeforePoints : 0));
+  if (safePayable <= 0) {
+    return { eligible: false, discountAmount: 0, pointsCost: cost, reason: 'Đơn hàng đã về 0đ' };
+  }
+
+  const activeItems = activeOrderItems.filter((it) => !isItemCancelled(it) && it.quantity > 0);
+  if (activeItems.length === 0) {
+    return { eligible: false, discountAmount: 0, pointsCost: cost, reason: 'Chưa có món trong đơn' };
+  }
+
+  let rawDiscount = 0;
+  if (rule.rewardType === 'free_upsize') {
+    const cap = rule.maxDiscountVnd && rule.maxDiscountVnd > 0 ? Math.round(rule.maxDiscountVnd) : 10000;
+    let bestUpsize = 0;
+    for (const it of activeItems) {
+      const surcharge = SIZE_SURCHARGES[it.size] || 0;
+      if (surcharge > bestUpsize) bestUpsize = surcharge;
+    }
+    if (bestUpsize <= 0) {
+      return {
+        eligible: false,
+        discountAmount: 0,
+        pointsCost: cost,
+        reason: 'Đơn chưa có ly Size M/L để Free Up Size',
+      };
+    }
+    rawDiscount = Math.min(bestUpsize, cap);
+  } else if (rule.rewardType === 'free_topping') {
+    const cap = rule.maxDiscountVnd && rule.maxDiscountVnd > 0 ? Math.round(rule.maxDiscountVnd) : 15000;
+    let bestTopping = 0;
+    for (const it of activeItems) {
+      for (const top of it.toppings || []) {
+        if ((top.price || 0) > bestTopping) bestTopping = top.price || 0;
+      }
+    }
+    if (bestTopping <= 0) {
+      return {
+        eligible: false,
+        discountAmount: 0,
+        pointsCost: cost,
+        reason: 'Đơn chưa có Topping để miễn phí',
+      };
+    }
+    rawDiscount = Math.min(bestTopping, cap);
+  } else if (rule.rewardType === 'discount_amount') {
+    rawDiscount = Math.max(0, Math.round(rule.discountValue || 0));
+  } else if (rule.rewardType === 'discount_percent') {
+    const pct = Math.min(100, Math.max(0, rule.discountValue || 0));
+    rawDiscount = Math.round((safePayable * pct) / 100);
+    if (rule.maxDiscountVnd && rule.maxDiscountVnd > 0) {
+      rawDiscount = Math.min(rawDiscount, Math.round(rule.maxDiscountVnd));
+    }
+  } else if (rule.rewardType === 'free_item') {
+    const cap =
+      rule.maxDiscountVnd && rule.maxDiscountVnd > 0
+        ? Math.round(rule.maxDiscountVnd)
+        : rule.discountValue && rule.discountValue > 0
+        ? Math.round(rule.discountValue)
+        : 35000;
+    let highestUnit = 0;
+    for (const it of activeItems) {
+      if (it.unitPrice > highestUnit) highestUnit = it.unitPrice;
+    }
+    rawDiscount = Math.min(highestUnit, cap);
+  }
+
+  const finalDiscount = Math.min(safePayable, Math.max(0, Math.round(rawDiscount)));
+  if (finalDiscount <= 0) {
+    return { eligible: false, discountAmount: 0, pointsCost: cost, reason: 'Giá trị ưu đãi bằng 0đ' };
+  }
+
+  return {
+    eligible: true,
+    discountAmount: finalDiscount,
+    pointsCost: cost,
+  };
+}
+
 export function isPromotionInHappyHour(promo: Pick<Promotion, 'happyHourStart' | 'happyHourEnd'>, nowTs: number = Date.now()): boolean {
   if (!promo.happyHourStart || !promo.happyHourEnd) return true;
   const parseMinutes = (hhmm: string) => {
@@ -365,30 +514,54 @@ export function computeRecipeCogs(
   };
 }
 
+export function computeToppingCogs(
+  topping: Pick<ToppingOption, 'price' | 'recipe'>,
+  ingredients: Ingredient[]
+): RecipeCogsResult {
+  return computeRecipeCogs({ price: topping.price, recipe: topping.recipe || [] }, ingredients);
+}
+
 export function computeStockDeductions(
-  orderItems: Pick<OrderItem, 'menuItemId' | 'quantity' | 'status' | 'kdsStatus'>[],
-  menuItems: Pick<MenuItem, 'id' | 'recipe' | 'isCombo' | 'comboItems'>[]
+  orderItems: Array<
+    Pick<OrderItem, 'menuItemId' | 'quantity' | 'status' | 'kdsStatus'> & { toppings?: SelectedTopping[] }
+  >,
+  menuItems: Pick<MenuItem, 'id' | 'recipe' | 'isCombo' | 'comboItems'>[],
+  storeToppings?: Pick<ToppingOption, 'id' | 'recipe'>[]
 ): Record<string, number> {
   const menuMap = new Map(menuItems.map((m) => [m.id, m]));
+  const toppingMap = new Map((storeToppings || []).map((t) => [t.id, t]));
   const deductions: Record<string, number> = {};
 
   for (const item of orderItems) {
     if (isItemCancelled(item)) continue;
     const menu = menuMap.get(item.menuItemId);
-    if (!menu) continue;
 
-    if (menu.isCombo && menu.comboItems && menu.comboItems.length > 0) {
-      for (const comp of menu.comboItems) {
-        const compMenu = menuMap.get(comp.menuItemId);
-        if (!compMenu) continue;
-        for (const line of compMenu.recipe || []) {
-          deductions[line.ingredientId] =
-            (deductions[line.ingredientId] || 0) + line.quantity * comp.quantity * item.quantity;
+    if (menu) {
+      if (menu.isCombo && menu.comboItems && menu.comboItems.length > 0) {
+        for (const comp of menu.comboItems) {
+          const compMenu = menuMap.get(comp.menuItemId);
+          if (!compMenu) continue;
+          for (const line of compMenu.recipe || []) {
+            deductions[line.ingredientId] =
+              (deductions[line.ingredientId] || 0) + line.quantity * comp.quantity * item.quantity;
+          }
+        }
+      } else {
+        for (const line of menu.recipe || []) {
+          deductions[line.ingredientId] = (deductions[line.ingredientId] || 0) + line.quantity * item.quantity;
         }
       }
-    } else {
-      for (const line of menu.recipe || []) {
-        deductions[line.ingredientId] = (deductions[line.ingredientId] || 0) + line.quantity * item.quantity;
+    }
+
+    // Deduct raw ingredients used by any selected toppings on this item
+    if (Array.isArray(item.toppings) && item.toppings.length > 0 && toppingMap.size > 0) {
+      for (const selected of item.toppings) {
+        const toppingDef = toppingMap.get(selected.id);
+        if (!toppingDef) continue;
+        for (const line of toppingDef.recipe || []) {
+          deductions[line.ingredientId] =
+            (deductions[line.ingredientId] || 0) + line.quantity * item.quantity;
+        }
       }
     }
   }

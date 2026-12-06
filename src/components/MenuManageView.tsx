@@ -23,15 +23,19 @@ import type {
   RecipeIngredient,
   SalesChannel,
   StoreSnapshot,
+  ToppingOption,
 } from '../types/pos';
 import {
   computeChannelMarginPreview,
   computeDraftRecipeCost,
   computeIngredientUnitCost,
   computeRecipeCogs,
+  computeToppingCogs,
   formatVnd,
+  generateId,
   generateNextCode,
   resolveChannelCommissions,
+  resolveStoreToppings,
   suggestPartnerChannelPrice,
   type DraftRecipeLine,
 } from '../utils/posMath';
@@ -89,7 +93,7 @@ function parsePartnerPriceInputs(
 }
 
 export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
-  const [subTab, setSubTab] = useState<'items' | 'combos' | 'promos'>('items');
+  const [subTab, setSubTab] = useState<'items' | 'toppings' | 'combos' | 'promos'>('items');
   const [search, setSearch] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -136,6 +140,54 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
   const [promoStart, setPromoStart] = useState('');
   const [promoEnd, setPromoEnd] = useState('');
   const [promoActive, setPromoActive] = useState(true);
+
+  // Topping modal + Ingredient recipe builder
+  const [toppingModalOpen, setToppingModalOpen] = useState(false);
+  const [editingTopping, setEditingTopping] = useState<ToppingOption | null>(null);
+  const [toppingName, setToppingName] = useState('');
+  const [toppingPrice, setToppingPrice] = useState('8000');
+  const [toppingNote, setToppingNote] = useState('');
+  const [toppingAvailable, setToppingAvailable] = useState(true);
+  const [toppingRecipe, setToppingRecipe] = useState<RecipeIngredient[]>([]);
+  const [pickToppingIngId, setPickToppingIngId] = useState('');
+  const [showQuickIngForm, setShowQuickIngForm] = useState(false);
+  const [quickIngName, setQuickIngName] = useState('');
+  const [quickIngPurchaseUnit, setQuickIngPurchaseUnit] = useState('kg');
+  const [quickIngBaseUnit, setQuickIngBaseUnit] = useState('g');
+  const [quickIngConv, setQuickIngConv] = useState('1000');
+  const [quickIngPrice, setQuickIngPrice] = useState('65000');
+  const [quickIngSaving, setQuickIngSaving] = useState(false);
+
+  const storeToppings = useMemo(
+    () => resolveStoreToppings(snapshot.store.toppings),
+    [snapshot.store.toppings]
+  );
+
+  const ingredientMap = useMemo(
+    () => new Map(snapshot.ingredients.map((i) => [i.id, i])),
+    [snapshot.ingredients]
+  );
+
+  const filteredToppings = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return storeToppings.filter((t) => {
+      if (!q) return true;
+      if (t.name.toLowerCase().includes(q) || (t.note || '').toLowerCase().includes(q)) return true;
+      return (t.recipe || []).some((r) => {
+        const ing = ingredientMap.get(r.ingredientId);
+        return ing ? ing.name.toLowerCase().includes(q) : false;
+      });
+    });
+  }, [storeToppings, search, ingredientMap]);
+
+  const draftToppingCogs = useMemo(
+    () =>
+      computeToppingCogs(
+        { price: Math.max(0, Math.round(Number(toppingPrice) || 0)), recipe: toppingRecipe },
+        snapshot.ingredients
+      ),
+    [toppingPrice, toppingRecipe, snapshot.ingredients]
+  );
 
   const singleItems = useMemo(
     () => snapshot.menuItems.filter((m) => !m.isCombo),
@@ -618,6 +670,167 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
     );
   }
 
+  // Topping handlers
+  function openCreateTopping() {
+    setEditingTopping(null);
+    setToppingName('');
+    setToppingPrice('8000');
+    setToppingNote('');
+    setToppingAvailable(true);
+    setToppingRecipe([]);
+    setPickToppingIngId(snapshot.ingredients[0]?.id || '');
+    setShowQuickIngForm(false);
+    setQuickIngName('');
+    setToppingModalOpen(true);
+  }
+
+  function openEditTopping(t: ToppingOption) {
+    setEditingTopping(t);
+    setToppingName(t.name);
+    setToppingPrice(String(t.price));
+    setToppingNote(t.note || '');
+    setToppingAvailable(t.available);
+    setToppingRecipe((t.recipe || []).map((r) => ({ ...r })));
+    setPickToppingIngId(snapshot.ingredients[0]?.id || '');
+    setShowQuickIngForm(false);
+    setQuickIngName('');
+    setToppingModalOpen(true);
+  }
+
+  function handleAddIngredientToTopping() {
+    if (!pickToppingIngId) return;
+    const ing = ingredientMap.get(pickToppingIngId);
+    if (!ing) return;
+    setToppingRecipe((prev) => {
+      const idx = prev.findIndex((r) => r.ingredientId === ing.id);
+      if (idx >= 0) {
+        return prev.map((r, i) => (i === idx ? { ...r, quantity: r.quantity + 10 } : r));
+      }
+      const defaultQty = ing.baseUnit === 'cái' || ing.baseUnit === 'gói' || ing.baseUnit === 'viên' ? 1 : 30;
+      return [...prev, { ingredientId: ing.id, quantity: defaultQty }];
+    });
+  }
+
+  function handleToppingRecipeQtyChange(ingredientId: string, nextQty: number) {
+    setToppingRecipe((prev) =>
+      prev.map((r) =>
+        r.ingredientId === ingredientId ? { ...r, quantity: Math.max(0, Number.isFinite(nextQty) ? nextQty : 0) } : r
+      )
+    );
+  }
+
+  function handleRemoveToppingRecipeLine(ingredientId: string) {
+    setToppingRecipe((prev) => prev.filter((r) => r.ingredientId !== ingredientId));
+  }
+
+  async function handleQuickCreateToppingIngredient() {
+    if (!quickIngName.trim()) {
+      onNotify('warning', 'Vui lòng nhập tên nguyên liệu.');
+      return;
+    }
+    const conv = Math.max(1, Number(quickIngConv) || 1);
+    const importPrice = Math.max(0, Math.round(Number(quickIngPrice) || 0));
+    setQuickIngSaving(true);
+    try {
+      const nextCode = generateNextCode(
+        'NL',
+        snapshot.ingredients.map((i) => i.code),
+        2
+      );
+      const created = await dopiBackend.saveIngredient(snapshot.store.id, {
+        id: '',
+        code: nextCode,
+        name: quickIngName.trim(),
+        purchaseUnit: quickIngPurchaseUnit.trim() || 'kg',
+        baseUnit: quickIngBaseUnit.trim() || 'g',
+        conversionRate: conv,
+        lastImportPrice: importPrice,
+        currentStock: conv,
+        minThreshold: Math.max(1, Math.round(conv * 0.2)),
+        history: [],
+      });
+      setToppingRecipe((prev) => [
+        ...prev,
+        { ingredientId: created.id, quantity: created.baseUnit === 'cái' ? 1 : 30 },
+      ]);
+      setPickToppingIngId(created.id);
+      setQuickIngName('');
+      setShowQuickIngForm(false);
+      onNotify(
+        'success',
+        `Đã thêm "${created.name}" (${nextCode}) vào kho`,
+        'Nguyên liệu đã tự động gắn vào định lượng topping này.'
+      );
+    } catch (err) {
+      onNotify('error', 'Không thể tạo nguyên liệu mới', err instanceof Error ? err.message : undefined);
+    } finally {
+      setQuickIngSaving(false);
+    }
+  }
+
+  async function handleSaveTopping(e: FormEvent) {
+    e.preventDefault();
+    if (!toppingName.trim()) {
+      onNotify('warning', 'Vui lòng nhập tên Topping.');
+      return;
+    }
+    const parsedPrice = Number(toppingPrice);
+    if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+      onNotify('warning', 'Giá bán Topping không hợp lệ.');
+      return;
+    }
+    const cleanedRecipe = toppingRecipe.filter((r) => r.ingredientId && r.quantity > 0);
+    const nextItem: ToppingOption = {
+      id: editingTopping?.id || generateId('top'),
+      name: toppingName.trim(),
+      price: Math.round(parsedPrice),
+      available: toppingAvailable,
+      recipe: cleanedRecipe,
+      ...(toppingNote.trim() ? { note: toppingNote.trim() } : {}),
+    };
+    const nextList = editingTopping
+      ? storeToppings.map((t) => (t.id === editingTopping.id ? nextItem : t))
+      : [...storeToppings, nextItem];
+
+    setBusy(true);
+    try {
+      await dopiBackend.updateStoreProfile(snapshot.store.id, { toppings: nextList });
+      setToppingModalOpen(false);
+      onNotify(
+        'success',
+        editingTopping ? `Đã cập nhật topping ${nextItem.name}` : `Đã thêm topping ${nextItem.name}`,
+        cleanedRecipe.length > 0
+          ? `Đã liên kết ${cleanedRecipe.length} nguyên liệu kho · Giá vốn ${formatVnd(draftToppingCogs.cogs)} (${draftToppingCogs.costRatioPercent}%).`
+          : 'Topping đã đồng bộ ngay lên màn hình POS & máy Order.'
+      );
+    } catch (err) {
+      onNotify('error', 'Không thể lưu Topping', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleToppingAvailable(topping: ToppingOption) {
+    const nextAvail = !topping.available;
+    const nextList = storeToppings.map((t) =>
+      t.id === topping.id ? { ...t, available: nextAvail } : t
+    );
+    await dopiBackend.updateStoreProfile(snapshot.store.id, { toppings: nextList });
+    onNotify(
+      nextAvail ? 'success' : 'warning',
+      nextAvail ? `Đã mở bán lại topping: ${topping.name}` : `Đã báo tạm hết topping: ${topping.name}`,
+      nextAvail
+        ? 'Nhân viên đã có thể chọn topping này khi lên đơn.'
+        : 'Topping đã tạm ẩn trên màn hình chọn món của nhân viên.'
+    );
+  }
+
+  async function handleDeleteTopping(topping: ToppingOption) {
+    const nextList = storeToppings.filter((t) => t.id !== topping.id);
+    await dopiBackend.updateStoreProfile(snapshot.store.id, { toppings: nextList });
+    onNotify('info', `Đã xóa topping "${topping.name}"`);
+  }
+
   const singlePriceMap = useMemo(
     () => new Map(singleItems.map((m) => [m.id, m.price])),
     [singleItems]
@@ -642,6 +855,16 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
           >
             <Coffee className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Thực đơn món lẻ ({singleItems.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('toppings')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+              subTab === 'toppings' ? 'bg-white text-[#0F172A] shadow-xs' : 'text-[#64748B] hover:text-[#0F172A]'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Topping &amp; Định lượng ({storeToppings.length})</span>
           </button>
           <button
             type="button"
@@ -676,7 +899,13 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
               aria-label="Tìm món trong thực đơn"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={subTab === 'combos' ? 'Tìm gói Combo...' : 'Tìm tên món, danh mục...'}
+              placeholder={
+                subTab === 'toppings'
+                  ? 'Tìm tên topping, nguyên liệu...'
+                  : subTab === 'combos'
+                    ? 'Tìm gói Combo...'
+                    : 'Tìm tên món, danh mục...'
+              }
               className="w-full h-10 pl-9 pr-3 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
             />
           </div>
@@ -688,6 +917,16 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
             >
               <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>Thêm món</span>
+            </button>
+          )}
+          {subTab === 'toppings' && (
+            <button
+              type="button"
+              onClick={openCreateTopping}
+              className="h-10 px-3.5 sm:px-4 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Thêm Topping</span>
             </button>
           )}
           {subTab === 'combos' && (
@@ -983,6 +1222,250 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
                             })}
                           </div>
                         )}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </>
+      )}
+
+      {/* TAB 1.5: CUSTOMIZABLE TOPPINGS & RECIPES */}
+      {subTab === 'toppings' && (
+        <>
+          <div className="bg-blue-50/70 border border-blue-200/80 rounded-xl px-4 py-3 text-xs text-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <p className="font-semibold text-[#0F172A]">
+                Kiểm soát nguyên liệu &amp; giá vốn cho từng phần Topping
+              </p>
+              <p className="text-[11px] text-[#64748B] mt-0.5">
+                Gắn định lượng kho (VD: 30g Trân châu, 20ml Kem cheese) để tự động tính giá vốn &amp; trừ tồn kho mỗi khi khách gọi thêm Topping.
+              </p>
+            </div>
+            <span className="text-[11px] font-mono font-semibold text-[#2563EB] shrink-0">
+              {storeToppings.filter((t) => t.available).length}/{storeToppings.length} đang mở bán
+            </span>
+          </div>
+
+          {filteredToppings.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-2 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+              <Sparkles className="w-8 h-8 text-slate-300 mx-auto" aria-hidden="true" />
+              <p className="text-sm font-semibold text-[#0F172A]">Chưa có Topping nào phù hợp</p>
+              <p className="text-xs text-[#64748B]">
+                Bấm &ldquo;Thêm Topping&rdquo; để tùy chỉnh danh sách topping riêng cho quán và gắn định lượng nguyên liệu.
+              </p>
+            </div>
+          ) : (
+            <>
+              {/* Desktop Toppings Table */}
+              <div className="hidden md:block bg-white border border-slate-200 rounded-xl overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-[#64748B] font-semibold">
+                        <th className="py-3 px-4">Tên Topping</th>
+                        <th className="py-3 px-4">Định lượng nguyên liệu kho</th>
+                        <th className="py-3 px-4 text-right">Giá bán thêm</th>
+                        <th className="py-3 px-4 text-right">Giá vốn &amp; % Cost</th>
+                        <th className="py-3 px-4">Trạng thái</th>
+                        <th className="py-3 px-4 text-right">Thao tác</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredToppings.map((t) => {
+                        const cogs = computeToppingCogs(t, snapshot.ingredients);
+                        const highCost = cogs.costRatioPercent > 45;
+                        return (
+                          <tr key={t.id} className="hover:bg-slate-50/70 transition-colors">
+                            <td className="py-3.5 px-4">
+                              <p className="font-semibold text-[#0F172A]">{t.name}</p>
+                              {t.note && <p className="text-[11px] text-[#64748B] mt-0.5">{t.note}</p>}
+                            </td>
+                            <td className="py-3.5 px-4">
+                              {t.recipe && t.recipe.length > 0 ? (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {t.recipe.map((r) => {
+                                    const ing = ingredientMap.get(r.ingredientId);
+                                    return (
+                                      <span
+                                        key={r.ingredientId}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[11px] font-medium"
+                                      >
+                                        <span className="font-mono font-semibold text-[#0F172A]">
+                                          {r.quantity}
+                                          {ing?.baseUnit || ''}
+                                        </span>
+                                        <span>{ing?.name || 'Nguyên liệu đã xóa'}</span>
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <span className="text-[11px] text-slate-400 italic">
+                                  Chưa gắn định lượng (bấm Sửa để cấu hình)
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 text-right font-mono font-bold tabular-nums text-[#0F172A]">
+                              +{formatVnd(t.price)}
+                            </td>
+                            <td className="py-3.5 px-4 text-right">
+                              {t.recipe && t.recipe.length > 0 ? (
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono tabular-nums text-[11px] font-semibold ${
+                                    highCost
+                                      ? 'bg-[#FFF1F2] text-[#E11D48]'
+                                      : cogs.costRatioPercent > 35
+                                        ? 'bg-[#FFFBEB] text-[#D97706]'
+                                        : 'bg-[#ECFDF5] text-[#059669]'
+                                  }`}
+                                >
+                                  {formatVnd(cogs.cogs)} · {cogs.costRatioPercent}%
+                                </span>
+                              ) : (
+                                <span className="font-mono text-[11px] text-slate-400">0đ</span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4">
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={t.available}
+                                onClick={() => handleToggleToppingAvailable(t)}
+                                className={`inline-flex items-center gap-2 font-semibold ${
+                                  t.available ? 'text-[#059669]' : 'text-[#E11D48]'
+                                }`}
+                              >
+                                <span
+                                  className={`w-9 h-5 rounded-full p-0.5 transition-colors flex items-center ${
+                                    t.available ? 'bg-[#059669] justify-end' : 'bg-slate-300 justify-start'
+                                  }`}
+                                >
+                                  <span className="w-4 h-4 rounded-full bg-white shadow-xs" />
+                                </span>
+                                <span>{t.available ? 'Còn bán' : 'Tạm hết'}</span>
+                              </button>
+                            </td>
+                            <td className="py-3.5 px-4 text-right">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditTopping(t)}
+                                  aria-label={`Sửa topping ${t.name}`}
+                                  className="w-8 h-8 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600 flex items-center justify-center transition-colors"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteTopping(t)}
+                                  aria-label={`Xóa topping ${t.name}`}
+                                  className="w-8 h-8 rounded-lg border border-slate-200 hover:bg-[#FFF1F2] hover:text-[#E11D48] hover:border-rose-200 text-slate-500 flex items-center justify-center transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Mobile Smart Cards */}
+              <div className="md:hidden space-y-2.5">
+                {filteredToppings.map((t) => {
+                  const cogs = computeToppingCogs(t, snapshot.ingredients);
+                  const highCost = cogs.costRatioPercent > 45;
+                  return (
+                    <div
+                      key={t.id}
+                      className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] space-y-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <h3 className="text-[15px] font-bold text-[#0F172A] truncate">{t.name}</h3>
+                          {t.recipe && t.recipe.length > 0 ? (
+                            <div className="flex flex-wrap gap-1 mt-1.5">
+                              {t.recipe.map((r) => {
+                                const ing = ingredientMap.get(r.ingredientId);
+                                return (
+                                  <span
+                                    key={r.ingredientId}
+                                    className="px-2 py-0.5 rounded bg-slate-100 text-[10px] font-medium text-slate-700"
+                                  >
+                                    {r.quantity}
+                                    {ing?.baseUnit || ''} {ing?.name || 'NL'}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-slate-400 italic mt-1">Chưa gắn định lượng kho</p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => openEditTopping(t)}
+                            aria-label={`Sửa topping ${t.name}`}
+                            className="w-8 h-8 rounded-lg border border-slate-200 text-slate-600 flex items-center justify-center"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteTopping(t)}
+                            aria-label={`Xóa topping ${t.name}`}
+                            className="w-8 h-8 rounded-lg border border-slate-200 hover:bg-[#FFF1F2] hover:text-[#E11D48] text-slate-500 flex items-center justify-center"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-[15px] font-bold font-mono tabular-nums text-[#0F172A]">
+                            +{formatVnd(t.price)}
+                          </span>
+                          {t.recipe && t.recipe.length > 0 && (
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold tabular-nums ${
+                                highCost
+                                  ? 'bg-[#FFF1F2] text-[#E11D48]'
+                                  : cogs.costRatioPercent > 35
+                                    ? 'bg-[#FFFBEB] text-[#D97706]'
+                                    : 'bg-[#ECFDF5] text-[#059669]'
+                              }`}
+                            >
+                              Vốn {formatVnd(cogs.cogs)} ({cogs.costRatioPercent}%)
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={t.available}
+                          aria-label={t.available ? `Tắt ${t.name}` : `Bật ${t.name}`}
+                          onClick={() => handleToggleToppingAvailable(t)}
+                          className="inline-flex items-center gap-1.5 shrink-0"
+                        >
+                          <span className={`text-[11px] font-semibold ${t.available ? 'text-[#059669]' : 'text-[#E11D48]'}`}>
+                            {t.available ? 'Còn' : 'Hết'}
+                          </span>
+                          <span
+                            className={`w-9 h-5 rounded-full p-0.5 transition-colors flex items-center ${
+                              t.available ? 'bg-[#059669] justify-end' : 'bg-slate-300 justify-start'
+                            }`}
+                          >
+                            <span className="w-4 h-4 rounded-full bg-white shadow-xs" />
+                          </span>
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
@@ -2126,6 +2609,304 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
               </button>
               <button type="submit" disabled={busy} className="h-10 px-5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold transition-colors">
                 Lưu khuyến mãi
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL 4: ADD / EDIT TOPPING WITH INGREDIENT RECIPE */}
+      {toppingModalOpen && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-slate-900/55 backdrop-blur-xs">
+          <form
+            onSubmit={handleSaveTopping}
+            className="w-full max-w-lg max-h-[92vh] overflow-y-auto bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4 shadow-[0_16px_48px_rgba(15,23,42,0.18)]"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-[15px] font-bold text-[#0F172A]">
+                  {editingTopping ? 'Chỉnh sửa Topping & Định lượng' : 'Thêm Topping mới'}
+                </h3>
+                <p className="text-[11px] text-[#64748B]">
+                  Gắn nguyên liệu từ kho để tự động tính giá vốn và trừ tồn kho khi bán
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setToppingModalOpen(false)}
+                aria-label="Đóng"
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label htmlFor="top-name" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Tên Topping
+                </label>
+                <input
+                  id="top-name"
+                  type="text"
+                  required
+                  value={toppingName}
+                  onChange={(e) => setToppingName(e.target.value)}
+                  placeholder="VD: Trân châu đường đen, Kem cheese..."
+                  className="w-full h-10 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
+                />
+              </div>
+              <div>
+                <label htmlFor="top-price" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Giá bán thêm (VNĐ)
+                </label>
+                <input
+                  id="top-price"
+                  type="number"
+                  min={0}
+                  step={1000}
+                  required
+                  value={toppingPrice}
+                  onChange={(e) => setToppingPrice(e.target.value)}
+                  className="w-full h-10 px-3 text-sm font-mono font-bold tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
+                />
+              </div>
+            </div>
+
+            {/* Ingredient Recipe Builder for Topping */}
+            <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/70 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-bold text-[#0F172A]">
+                  Định lượng nguyên liệu đầu vào (trừ kho tự động)
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowQuickIngForm((v) => !v)}
+                  className="text-[11px] font-semibold text-[#2563EB] hover:underline flex items-center gap-1"
+                >
+                  <PackagePlus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{showQuickIngForm ? 'Ẩn tạo nhanh NL' : '+ Tạo nguyên liệu mới'}</span>
+                </button>
+              </div>
+
+              {showQuickIngForm && (
+                <div className="p-3 bg-white border border-blue-200 rounded-lg space-y-2.5">
+                  <p className="text-[11px] font-semibold text-[#2563EB]">
+                    Thêm nhanh nguyên liệu vào Kho &amp; gắn ngay cho Topping này
+                  </p>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    <div className="col-span-2 sm:col-span-3">
+                      <input
+                        type="text"
+                        value={quickIngName}
+                        onChange={(e) => setQuickIngName(e.target.value)}
+                        placeholder="Tên nguyên liệu (VD: Hạt trân châu sống)"
+                        className="w-full h-9 px-2.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-[#2563EB]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-[#64748B] mb-0.5">ĐV nhập (kg, hộp...)</label>
+                      <input
+                        type="text"
+                        value={quickIngPurchaseUnit}
+                        onChange={(e) => setQuickIngPurchaseUnit(e.target.value)}
+                        className="w-full h-8 px-2 text-xs border border-slate-200 rounded-md"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-[#64748B] mb-0.5">ĐV pha chế (g, ml...)</label>
+                      <input
+                        type="text"
+                        value={quickIngBaseUnit}
+                        onChange={(e) => setQuickIngBaseUnit(e.target.value)}
+                        className="w-full h-8 px-2 text-xs border border-slate-200 rounded-md"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-[#64748B] mb-0.5">Quy đổi (1 ĐV nhập = ?)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        value={quickIngConv}
+                        onChange={(e) => setQuickIngConv(e.target.value)}
+                        className="w-full h-8 px-2 text-xs font-mono tabular-nums border border-slate-200 rounded-md"
+                      />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="block text-[10px] text-[#64748B] mb-0.5">Giá nhập / 1 ĐV mua (VNĐ)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={1000}
+                        value={quickIngPrice}
+                        onChange={(e) => setQuickIngPrice(e.target.value)}
+                        className="w-full h-8 px-2 text-xs font-mono tabular-nums border border-slate-200 rounded-md"
+                      />
+                    </div>
+                    <div className="flex items-end">
+                      <button
+                        type="button"
+                        disabled={quickIngSaving}
+                        onClick={handleQuickCreateToppingIngredient}
+                        className="w-full h-8 rounded-md bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold transition-colors disabled:opacity-60"
+                      >
+                        {quickIngSaving ? 'Đang lưu...' : 'Lưu & Gắn'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                <select
+                  aria-label="Chọn nguyên liệu kho cho topping"
+                  value={pickToppingIngId}
+                  onChange={(e) => setPickToppingIngId(e.target.value)}
+                  className="flex-1 min-w-0 h-9 px-2.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#2563EB]"
+                >
+                  {snapshot.ingredients.length === 0 ? (
+                    <option value="">Chưa có nguyên liệu trong kho</option>
+                  ) : (
+                    snapshot.ingredients.map((ing) => (
+                      <option key={ing.id} value={ing.id}>
+                        {ing.code ? `[${ing.code}] ` : ''}
+                        {ing.name} ({formatVnd(ing.lastImportPrice)}/{ing.purchaseUnit} · Tồn {ing.currentStock}
+                        {ing.baseUnit})
+                      </option>
+                    ))
+                  )}
+                </select>
+                <button
+                  type="button"
+                  onClick={handleAddIngredientToTopping}
+                  disabled={!pickToppingIngId}
+                  className="h-9 px-3 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1 shrink-0 disabled:opacity-50"
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Gắn NL</span>
+                </button>
+              </div>
+
+              {toppingRecipe.length === 0 ? (
+                <p className="text-[11px] text-[#64748B] text-center py-2">
+                  Chưa chọn nguyên liệu định lượng. Chọn nguyên liệu ở trên để tự động trừ kho khi bán.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {toppingRecipe.map((line) => {
+                    const ing = ingredientMap.get(line.ingredientId);
+                    const lineCost = ing ? Math.round(computeIngredientUnitCost(ing) * line.quantity) : 0;
+                    return (
+                      <div
+                        key={line.ingredientId}
+                        className="flex items-center justify-between gap-2 px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="font-semibold text-[#0F172A] truncate">
+                            {ing?.name || 'Nguyên liệu đã xóa'}
+                          </p>
+                          <p className="text-[10px] font-mono tabular-nums text-[#64748B]">
+                            Giá vốn: <strong className="text-[#0F172A]">{formatVnd(lineCost)}</strong>
+                            {ing ? ` · Tồn: ${ing.currentStock} ${ing.baseUnit}` : ''}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            aria-label={`Định lượng ${ing?.name || ''}`}
+                            value={line.quantity}
+                            onChange={(e) =>
+                              handleToppingRecipeQtyChange(line.ingredientId, Number(e.target.value))
+                            }
+                            className="w-20 h-8 px-2 text-right font-mono font-bold tabular-nums text-xs border border-slate-200 rounded-md focus:outline-none focus:border-[#2563EB]"
+                          />
+                          <span className="text-[11px] text-[#64748B] w-8">{ing?.baseUnit || 'g'}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveToppingRecipeLine(line.ingredientId)}
+                            aria-label={`Bỏ ${ing?.name || 'nguyên liệu'}`}
+                            className="p-1 text-slate-400 hover:text-[#E11D48]"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Live Costing Bar */}
+              <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200/80 text-center">
+                <div className="bg-white border border-slate-200 rounded-lg py-1.5 px-2">
+                  <p className="text-[10px] text-[#64748B]">Giá vốn / phần</p>
+                  <p className="text-xs font-bold font-mono tabular-nums text-[#0F172A]">
+                    {formatVnd(draftToppingCogs.cogs)}
+                  </p>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-lg py-1.5 px-2">
+                  <p className="text-[10px] text-[#64748B]">Tỷ lệ Cost</p>
+                  <p
+                    className={`text-xs font-bold font-mono tabular-nums ${
+                      draftToppingCogs.costRatioPercent > 45
+                        ? 'text-[#E11D48]'
+                        : draftToppingCogs.costRatioPercent > 35
+                          ? 'text-[#D97706]'
+                          : 'text-[#059669]'
+                    }`}
+                  >
+                    {draftToppingCogs.costRatioPercent}%
+                  </p>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-lg py-1.5 px-2">
+                  <p className="text-[10px] text-[#64748B]">Lãi gộp</p>
+                  <p className="text-xs font-bold font-mono tabular-nums text-[#059669]">
+                    {formatVnd(draftToppingCogs.grossProfit)}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="top-note" className="block text-xs font-semibold text-slate-700 mb-1">
+                Ghi chú (tùy chọn)
+              </label>
+              <input
+                id="top-note"
+                type="text"
+                value={toppingNote}
+                onChange={(e) => setToppingNote(e.target.value)}
+                placeholder="VD: Nấu mới mỗi 4 tiếng, bảo quản mát..."
+                className="w-full h-10 px-3 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
+              />
+            </div>
+
+            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={toppingAvailable}
+                onChange={(e) => setToppingAvailable(e.target.checked)}
+                className="w-4 h-4 accent-[#0F172A] rounded"
+              />
+              <span>Đang còn bán (hiển thị trên màn hình POS &amp; máy Order)</span>
+            </label>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setToppingModalOpen(false)}
+                className="h-10 px-4 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="h-10 px-5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold transition-colors disabled:opacity-60"
+              >
+                {busy ? 'Đang lưu...' : 'Lưu Topping'}
               </button>
             </div>
           </form>
