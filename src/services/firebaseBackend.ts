@@ -23,6 +23,7 @@ import {
   increment,
   initializeFirestore,
   limit,
+  memoryLocalCache,
   onSnapshot,
   orderBy,
   persistentLocalCache,
@@ -212,11 +213,23 @@ class FirebaseBackend implements DopiBackend {
             localCache: persistentLocalCache({
               tabManager: persistentMultipleTabManager(),
             }),
+            experimentalForceLongPolling: true,
           },
           firebaseConfig.firestoreDatabaseId
         );
       } catch {
-        this.db = getFirestore(this.app, firebaseConfig.firestoreDatabaseId);
+        try {
+          this.db = initializeFirestore(
+            this.app,
+            {
+              localCache: memoryLocalCache(),
+              experimentalForceLongPolling: true,
+            },
+            firebaseConfig.firestoreDatabaseId
+          );
+        } catch {
+          this.db = getFirestore(this.app, firebaseConfig.firestoreDatabaseId);
+        }
       }
       if (!this.connectionTested) {
         this.connectionTested = true;
@@ -226,11 +239,15 @@ class FirebaseBackend implements DopiBackend {
     return { app: this.app, auth: this.auth!, db: this.db! };
   }
 
-  private async testConnection(db: Firestore): Promise<void> {
+  private async testConnection(db: Firestore, attempt = 0): Promise<void> {
     try {
       await getDocFromServer(doc(db, 'test', 'connection'));
     } catch (error) {
       if (error instanceof Error && error.message.includes('the client is offline')) {
+        if (attempt < 1) {
+          await new Promise((resolve) => setTimeout(resolve, 2500));
+          return this.testConnection(db, attempt + 1);
+        }
         console.error('Please check your Firebase configuration.');
       }
     }

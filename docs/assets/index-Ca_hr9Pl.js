@@ -1,15 +1,5 @@
 // \0rolldown/runtime.js
-var __defProp = Object.defineProperty;
 var __commonJSMin = (cb, mod) => () => (mod || (cb((mod = { exports: {} }).exports, mod, mod.exports), cb = null), mod.exports);
-var __exportAll = (all, flags) => {
-	let target = Object.setPrototypeOf({}, null);
-	for (var name in all) __defProp(target, name, {
-		get: all[name],
-		enumerable: true
-	});
-	if (!(flags & 1)) __defProp(target, Symbol.toStringTag, { value: "Module" });
-	return flags & 2 ? target : Object.preventExtensions(target);
-};
 // \0vite/modulepreload-polyfill.js
 (function polyfill() {
 	const relList = document.createElement("link").relList;
@@ -13225,37 +13215,16 @@ var X$1 = createLucideIcon("x", [["path", {
 }]]);
 // firebase-applet-config.json
 var import_client = require_client();
-var firebase_applet_config_exports = /* @__PURE__ */ __exportAll({
-	apiKey: () => apiKey,
-	appId: () => appId,
-	authDomain: () => authDomain,
-	default: () => firebase_applet_config_default,
-	firestoreDatabaseId: () => firestoreDatabaseId,
-	measurementId: () => "",
-	messagingSenderId: () => messagingSenderId,
-	oAuthClientId: () => oAuthClientId,
-	projectId: () => projectId,
-	recaptchaSiteKey: () => "",
-	storageBucket: () => storageBucket
-});
-var projectId = "gen-lang-client-0806175489";
-var appId = "1:39643505005:web:78d1147eeb30b777aa3a64";
-var apiKey = "AIzaSyBNR0Z43AnraGQoZWlPw8GNlxyUbvM5EKE";
-var authDomain = "gen-lang-client-0806175489.firebaseapp.com";
-var firestoreDatabaseId = "ai-studio-dopipos-8e9e3a01-8833-4b3f-a4b4-29686b6f3247";
-var storageBucket = "gen-lang-client-0806175489.firebasestorage.app";
-var messagingSenderId = "39643505005";
-var oAuthClientId = "39643505005-chh6leav468ssh86u5hqcuocdkf7ir3n.apps.googleusercontent.com";
 var firebase_applet_config_default = {
-	projectId,
-	appId,
-	apiKey,
-	authDomain,
-	firestoreDatabaseId,
-	storageBucket,
-	messagingSenderId,
+	projectId: "gen-lang-client-0806175489",
+	appId: "1:39643505005:web:78d1147eeb30b777aa3a64",
+	apiKey: "AIzaSyBNR0Z43AnraGQoZWlPw8GNlxyUbvM5EKE",
+	authDomain: "gen-lang-client-0806175489.firebaseapp.com",
+	firestoreDatabaseId: "ai-studio-dopipos-8e9e3a01-8833-4b3f-a4b4-29686b6f3247",
+	storageBucket: "gen-lang-client-0806175489.firebasestorage.app",
+	messagingSenderId: "39643505005",
 	measurementId: "",
-	oAuthClientId,
+	oAuthClientId: "39643505005-chh6leav468ssh86u5hqcuocdkf7ir3n.apps.googleusercontent.com",
 	recaptchaSiteKey: ""
 };
 // src/config/firebaseConfig.ts
@@ -13285,8 +13254,6 @@ function resolveFirebaseConfig(env = {}, localFallback = {}) {
 		measurementId: cleanEnvStr(env.VITE_FIREBASE_MEASUREMENT_ID) || cleanEnvStr(jsonSecret.measurementId) || cleanEnvStr(localFallback.measurementId) || void 0
 	};
 }
-var localConfigModules = typeof import.meta !== "undefined" && typeof import.meta.glob === "function" ? /* #__PURE__ */ Object.assign({ "/firebase-applet-config.json": firebase_applet_config_exports }) : {};
-var localAppletConfig = Object.values(localConfigModules)[0]?.default ?? {};
 var firebaseConfig = resolveFirebaseConfig(typeof import.meta !== "undefined" && {
 	"BASE_URL": "./",
 	"DEV": false,
@@ -13299,7 +13266,7 @@ var firebaseConfig = resolveFirebaseConfig(typeof import.meta !== "undefined" &&
 	"MODE": "production",
 	"PROD": true,
 	"SSR": false
-} : {}, localAppletConfig);
+} : {}, firebase_applet_config_default && typeof firebase_applet_config_default === "object" ? firebase_applet_config_default : {});
 function isFirebaseConfigured(cfg = firebaseConfig) {
 	return Boolean(cfg?.apiKey && cfg?.projectId && cfg?.firestoreDatabaseId);
 }
@@ -13937,6 +13904,21 @@ var getDefaults = () => {
 */
 var getDefaultEmulatorHost = (productName) => getDefaults()?.emulatorHosts?.[productName];
 /**
+* Returns emulator hostname and port stored in the __FIREBASE_DEFAULTS__ object
+* for the given product.
+* @returns a pair of hostname and port like `["::1", 4000]` if available
+* @public
+*/
+var getDefaultEmulatorHostnameAndPort = (productName) => {
+	const host = getDefaultEmulatorHost(productName);
+	if (!host) return;
+	const separatorIndex = host.lastIndexOf(":");
+	if (separatorIndex <= 0 || separatorIndex + 1 === host.length) throw new Error(`Invalid host ${host} with no separate hostname and port!`);
+	const port = parseInt(host.substring(separatorIndex + 1), 10);
+	if (host[0] === "[") return [host.substring(1, separatorIndex - 1), port];
+	else return [host.substring(0, separatorIndex), port];
+};
+/**
 * Returns Firebase app config stored in the __FIREBASE_DEFAULTS__ object.
 * @public
 */
@@ -14005,6 +13987,36 @@ var Deferred = class {
 * See the License for the specific language governing permissions and
 * limitations under the License.
 */
+function createMockUserToken(token, projectId) {
+	if (token.uid) throw new Error("The \"uid\" field is no longer supported by mockUserToken. Please use \"sub\" instead for Firebase Auth User ID.");
+	const header = {
+		alg: "none",
+		type: "JWT"
+	};
+	const project = projectId || "demo-project";
+	const iat = token.iat || 0;
+	const sub = token.sub || token.user_id;
+	if (!sub) throw new Error("mockUserToken must contain 'sub' or 'user_id' field!");
+	const payload = {
+		iss: `https://securetoken.google.com/${project}`,
+		aud: project,
+		iat,
+		exp: iat + 3600,
+		auth_time: iat,
+		sub,
+		user_id: sub,
+		firebase: {
+			sign_in_provider: "custom",
+			identities: {}
+		},
+		...token
+	};
+	return [
+		base64urlEncodeWithoutPadding(JSON.stringify(header)),
+		base64urlEncodeWithoutPadding(JSON.stringify(payload)),
+		""
+	].join(".");
+}
 /**
 * @license
 * Copyright 2017 Google LLC
@@ -38797,6 +38809,24 @@ var __PRIVATE_Deferred = class {
 	}
 	shutdown() {}
 };
+/**
+* A CredentialsProvider that always returns a constant token. Used for
+* emulator token mocking.
+*/ var __PRIVATE_EmulatorAuthCredentialsProvider = class {
+	constructor(e) {
+		this.token = e, this.changeListener = null;
+	}
+	getToken() {
+		return Promise.resolve(this.token);
+	}
+	invalidateToken() {}
+	start(e, t) {
+		this.changeListener = t, e.enqueueRetryable((() => t(this.token.user)));
+	}
+	shutdown() {
+		this.changeListener = null;
+	}
+};
 var __PRIVATE_FirebaseAuthCredentialsProvider = class {
 	constructor(e) {
 		this.kt = e, this.currentUser = User.UNAUTHENTICATED, this.Qt = 0, this.forceRefresh = false, this.auth = null;
@@ -40673,6 +40703,43 @@ var _n = class Firestore {
 		}(this), Promise.resolve();
 	}
 };
+/**
+* Modify this instance to communicate with the Cloud Firestore emulator.
+*
+* Note: This must be called before this instance has been used to do any
+* operations.
+*
+* @param firestore - The `Firestore` instance to configure to connect to the
+* emulator.
+* @param host - the emulator host (ex: localhost).
+* @param port - the emulator port (ex: 9000).
+* @param options.mockUserToken - the mock auth token to use for unit testing
+* Security Rules.
+*/ function connectFirestoreEmulator(e, t, n, r = {}) {
+	e = ua(e, _n);
+	const i = isCloudWorkstation(t), s = e._getSettings(), _ = {
+		...s,
+		emulatorOptions: e._getEmulatorOptions()
+	}, o = `${t}:${n}`;
+	i && pingServer(`https://${o}`), s.host !== rn && s.host !== o && __PRIVATE_logWarn("Host has been set in both settings() and connectFirestoreEmulator(), emulator host will be used.");
+	const a = {
+		...s,
+		host: o,
+		ssl: i,
+		emulatorOptions: r
+	};
+	if (!deepEqual(a, _) && (e._setSettings(a), r.mockUserToken)) {
+		let t, n;
+		if ("string" == typeof r.mockUserToken) t = r.mockUserToken, n = User.MOCK_USER;
+		else {
+			t = createMockUserToken(r.mockUserToken, e._app?.options.projectId);
+			const i = r.mockUserToken.sub || r.mockUserToken.user_id;
+			if (!i) throw new J(K.INVALID_ARGUMENT, "mockUserToken must contain 'sub' or 'user_id' field!");
+			n = new User(i);
+		}
+		e._authCredentials = new __PRIVATE_EmulatorAuthCredentialsProvider(new __PRIVATE_OAuthToken(t, n));
+	}
+}
 /**
 * @license
 * Copyright 2020 Google LLC
@@ -53887,6 +53954,14 @@ var __PRIVATE_AsyncQueueImpl = class {
 		instanceIdentifier: n
 	});
 }
+function getFirestore(e, t) {
+	const n = "object" == typeof e ? e : getApp(), r = "string" == typeof e ? e : t || qe$1, i = _getProvider(n, "firestore").getImmediate({ identifier: r });
+	if (!i._initialized) {
+		const e = getDefaultEmulatorHostnameAndPort("firestore");
+		e && connectFirestoreEmulator(i, ...e);
+	}
+	return i;
+}
 /**
 * @internal
 */ function ha(e) {
@@ -54556,6 +54631,14 @@ function __PRIVATE_validateNewFieldFilter(e, t) {
 * See the License for the specific language governing permissions and
 * limitations under the License.
 */
+var __PRIVATE_MemoryLocalCacheImpl = class {
+	constructor(e) {
+		this.kind = "memory", this._onlineComponentProvider = OnlineComponentProvider.provider, this._offlineComponentProvider = e?.garbageCollector ? e.garbageCollector._offlineComponentProvider : { build: () => new __PRIVATE_LruGcMemoryOfflineComponentProvider(void 0) };
+	}
+	toJSON() {
+		return { kind: this.kind };
+	}
+};
 var __PRIVATE_PersistentLocalCacheImpl = class {
 	constructor(e) {
 		let t;
@@ -54565,6 +54648,12 @@ var __PRIVATE_PersistentLocalCacheImpl = class {
 		return { kind: this.kind };
 	}
 };
+/**
+* Creates an instance of `MemoryLocalCache`. The instance can be set to
+* `FirestoreSettings.cache` to tell the SDK which cache layer to use.
+*/ function memoryLocalCache(e) {
+	return new __PRIVATE_MemoryLocalCacheImpl(e);
+}
 /**
 * Creates an instance of `PersistentLocalCache`. The instance can be set to
 * `FirestoreSettings.cache` to tell the SDK which cache layer to use.
@@ -57220,7 +57309,21 @@ var FirebaseBackend = class {
 		if (!this.app) {
 			this.app = initializeApp(firebaseConfig);
 			this.auth = getAuth(this.app);
-			this.db = initializeFirestore(this.app, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }, firebaseConfig.firestoreDatabaseId);
+			try {
+				this.db = initializeFirestore(this.app, {
+					localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+					experimentalForceLongPolling: true
+				}, firebaseConfig.firestoreDatabaseId);
+			} catch {
+				try {
+					this.db = initializeFirestore(this.app, {
+						localCache: memoryLocalCache(),
+						experimentalForceLongPolling: true
+					}, firebaseConfig.firestoreDatabaseId);
+				} catch {
+					this.db = getFirestore(this.app, firebaseConfig.firestoreDatabaseId);
+				}
+			}
 			if (!this.connectionTested) {
 				this.connectionTested = true;
 				this.testConnection(this.db);
@@ -57232,11 +57335,17 @@ var FirebaseBackend = class {
 			db: this.db
 		};
 	}
-	async testConnection(db) {
+	async testConnection(db, attempt = 0) {
 		try {
 			await getDocFromServer(doc(db, "test", "connection"));
 		} catch (error) {
-			if (error instanceof Error && error.message.includes("the client is offline")) console.error("Please check your Firebase configuration.");
+			if (error instanceof Error && error.message.includes("the client is offline")) {
+				if (attempt < 1) {
+					await new Promise((resolve) => setTimeout(resolve, 2500));
+					return this.testConnection(db, attempt + 1);
+				}
+				console.error("Please check your Firebase configuration.");
+			}
 		}
 	}
 	handleFirestoreError(error, operationType, path) {
