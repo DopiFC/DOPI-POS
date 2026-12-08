@@ -68,6 +68,8 @@ export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
   const [address, setAddress] = useState(snapshot.store.address);
   const [phone, setPhone] = useState(snapshot.store.phone);
   const [receiptFooter, setReceiptFooter] = useState(snapshot.store.receiptFooter);
+  const [wifiName, setWifiName] = useState(snapshot.store.wifiName || '');
+  const [wifiPassword, setWifiPassword] = useState(snapshot.store.wifiPassword || '');
   const [logoBase64, setLogoBase64] = useState(snapshot.store.logoBase64 || '');
 
   const [bankBin, setBankBin] = useState(snapshot.store.bank.bankBin || '970422');
@@ -153,6 +155,8 @@ export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
         address: address.trim(),
         phone: phone.trim(),
         receiptFooter: receiptFooter.trim(),
+        wifiName: wifiName.trim(),
+        wifiPassword: wifiPassword.trim(),
         logoBase64: logoBase64 || '',
         bank: {
           bankBin: selectedBank.bin,
@@ -488,6 +492,35 @@ export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
                   className="w-full h-10 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-[#2563EB]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="cfg-wifi-name" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Tên Wi-Fi quán (in chân hóa đơn)
+                </label>
+                <input
+                  id="cfg-wifi-name"
+                  type="text"
+                  value={wifiName}
+                  onChange={(e) => setWifiName(e.target.value)}
+                  placeholder="VD: DOPI Coffee (để trống sẽ ẩn)"
+                  className="w-full h-10 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-[#2563EB]"
+                />
+              </div>
+              <div>
+                <label htmlFor="cfg-wifi-pass" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Mật khẩu Wi-Fi
+                </label>
+                <input
+                  id="cfg-wifi-pass"
+                  type="text"
+                  value={wifiPassword}
+                  onChange={(e) => setWifiPassword(e.target.value)}
+                  placeholder="VD: 88888888"
+                  className="w-full h-10 px-3 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-[#2563EB]"
                 />
               </div>
             </div>

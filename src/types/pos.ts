@@ -95,6 +95,8 @@ export interface StoreProfile {
   address: string;
   phone: string;
   receiptFooter: string;
+  wifiName?: string;
+  wifiPassword?: string;
   logoBase64?: string;
   quickReplies?: QuickReply[];
   bank: BankConfig;

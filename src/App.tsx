@@ -47,7 +47,7 @@ import {
   ZALO_BUY_KEY_URL,
   type OrderAlertNotification,
 } from './utils/notifications';
-import { computeStoreLicenseState, formatCountdown, generateId } from './utils/posMath';
+import { computeStoreLicenseState, formatCompactLicenseRemaining, formatCountdown, generateId } from './utils/posMath';
 import { playChime } from './utils/sound';
 
 interface NavItemConfig {
@@ -257,33 +257,43 @@ const MobileLicenseBanner = memo(function MobileLicenseBanner({
     return () => window.clearInterval(t);
   }, []);
   const state = computeStoreLicenseState(store, tick);
+  const compactRemaining = state.isActive
+    ? formatCompactLicenseRemaining(state.remainingMs)
+    : 'Hết hạn';
+
   return (
     <div className="sm:hidden px-4 pb-2.5">
       <div className="w-full rounded-lg bg-[#0F172A] text-white px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] min-w-0">
-        <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center gap-1.5 min-w-0 whitespace-nowrap overflow-hidden">
           <span
             className={`w-1.5 h-1.5 rounded-full shrink-0 ${
               state.isActive ? 'bg-amber-400' : 'bg-rose-500'
             }`}
             aria-hidden="true"
           />
-          <span className="truncate text-slate-300">{state.label}</span>
+          <span className="font-semibold text-slate-100 truncate">{state.label}</span>
           <span className="text-slate-500 shrink-0" aria-hidden="true">·</span>
-          <strong className="font-mono font-bold text-white tabular-nums shrink-0">
-            {state.isActive ? formatCountdown(state.remainingMs) : 'Hết hạn'}
+          <strong
+            className={`font-mono font-bold tabular-nums shrink-0 ${
+              state.isActive ? 'text-amber-300' : 'text-rose-400'
+            }`}
+          >
+            {compactRemaining}
           </strong>
         </div>
         {store.storeCode && (
           <button
             type="button"
             onClick={onCopyStoreCode}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/10 hover:bg-white/15 font-mono font-semibold text-blue-300 shrink-0 tabular-nums"
+            aria-label={`Sao chép ID Quán ${store.storeCode}`}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/10 hover:bg-white/15 font-mono font-semibold text-blue-300 shrink-0 tabular-nums whitespace-nowrap"
           >
+            <span className="text-[10px] font-sans font-medium text-slate-400">ID</span>
             <span>{store.storeCode}</span>
             {copiedCode ? (
-              <Check className="w-3 h-3 text-emerald-400" aria-hidden="true" />
+              <Check className="w-3 h-3 text-emerald-400 shrink-0" aria-hidden="true" />
             ) : (
-              <Copy className="w-3 h-3" aria-hidden="true" />
+              <Copy className="w-3 h-3 shrink-0" aria-hidden="true" />
             )}
           </button>
         )}
@@ -825,7 +835,8 @@ function AppInner() {
           <div className="h-12 sm:h-14 px-4 sm:px-6 flex items-center justify-between gap-3 min-w-0">
             <div className="min-w-0 flex-1 flex items-center gap-2.5">
               <h1 className="text-[15px] sm:text-base font-bold text-slate-900 truncate tracking-tight">
-                {currentNavMeta?.label || 'DOPI POS'}
+                <span className="sm:hidden">{currentNavMeta?.shortLabel || 'DOPI POS'}</span>
+                <span className="hidden sm:inline">{currentNavMeta?.label || 'DOPI POS'}</span>
               </h1>
               {isOwner && snapshot.store.storeCode && (
                 <button
@@ -870,32 +881,18 @@ function AppInner() {
                 </div>
               )}
 
-              {/* Mobile Row 1 Key & Zalo Compact Actions (Bell sits directly to the right of Key!) */}
-              <div className="flex sm:hidden items-center gap-1.5 shrink-0">
-                {isOwner && (
-                  <>
-                    <a
-                      href={ZALO_BUY_KEY_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      aria-label="Liên hệ mua Key qua Zalo 0376694616"
-                      className="h-8 px-2 rounded-lg border border-blue-200 bg-blue-50 text-[#2563EB] text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
-                    >
-                      <MessageCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span>Mua Key</span>
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => setUpgradeOpen(true)}
-                      aria-label="Nâng cấp Master Business"
-                      className="h-8 px-2.5 rounded-lg bg-[#FFFBEB] border border-amber-200 text-[#D97706] text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
-                    >
-                      <Crown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span>Key</span>
-                    </button>
-                  </>
-                )}
-              </div>
+              {/* Mobile Row 1: Single Key Button + Bell + Logout (no duplicate Mua Key button) */}
+              {isOwner && (
+                <button
+                  type="button"
+                  onClick={() => setUpgradeOpen(true)}
+                  aria-label="Nâng cấp Master Business"
+                  className="flex sm:hidden h-8 px-2.5 rounded-lg bg-[#FFFBEB] border border-amber-200 text-[#D97706] text-xs font-semibold items-center gap-1 whitespace-nowrap shrink-0"
+                >
+                  <Crown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Key</span>
+                </button>
+              )}
 
               {/* Notification Bell positioned directly to the RIGHT of Key CTA (Desktop + Mobile) */}
               <NotificationBell

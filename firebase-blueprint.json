@@ -17,6 +17,8 @@
         "licenseEndsAt": { "type": "number" },
         "planLabel": { "type": "string", "maxLength": 80 },
         "logoBase64": { "type": "string", "maxLength": 120000 },
+        "wifiName": { "type": "string", "maxLength": 80 },
+        "wifiPassword": { "type": "string", "maxLength": 80 },
         "toppings": { "type": "array", "description": "Customizable store toppings with ingredient recipes" },
         "loyaltyConfig": { "type": "object", "description": "Loyalty point rates and configurable milestone rewards" }
       },

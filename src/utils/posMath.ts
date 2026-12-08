@@ -1253,3 +1253,169 @@ export function computeDraftRecipeCost(
   };
 }
 
+/** Compact single-line license countdown for mobile status strip (e.g. "Còn 365 ngày" or "Còn 23:59:12") */
+export function formatCompactLicenseRemaining(remainingMs: number): string {
+  const clamped = Math.max(0, Math.floor(remainingMs / 1000));
+  if (clamped <= 0) return 'Hết hạn';
+  const days = Math.floor(clamped / 86400);
+  if (days >= 1) {
+    return `Còn ${days} ngày`;
+  }
+  const hours = Math.floor((clamped % 86400) / 3600);
+  const minutes = Math.floor((clamped % 3600) / 60);
+  const seconds = clamped % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `Còn ${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+}
+
+// Standard Code 39 character table (9 elements per char: alternating bar/space, 'w'=wide(3u), 'n'=narrow(1u))
+const CODE39_PATTERNS: Record<string, string> = {
+  '0': 'nnnwwnwnn',
+  '1': 'wnnwnnnnw',
+  '2': 'nnwwnnnnw',
+  '3': 'wnwwnnnnn',
+  '4': 'nnnwwnnnw',
+  '5': 'wnnwwnnnn',
+  '6': 'nnwwwnnnn',
+  '7': 'nnnwnnwnw',
+  '8': 'wnnwnnwnn',
+  '9': 'nnwwnnwnn',
+  A: 'wnnnnwnnw',
+  B: 'nnwnnwnnw',
+  C: 'wnwnnwnnn',
+  D: 'nnnnwwnnw',
+  E: 'wnnnwwnnn',
+  F: 'nnwnwwnnn',
+  G: 'nnnnnwwnw',
+  H: 'wnnnnwwnn',
+  I: 'nnwnnwwnn',
+  J: 'nnnnwwwnn',
+  K: 'wnnnnnnww',
+  L: 'nnwnnnnww',
+  M: 'wnwnnnnwn',
+  N: 'nnnnwnnww',
+  O: 'wnnnwnnwn',
+  P: 'nnwnwnnwn',
+  Q: 'nnnnnnwww',
+  R: 'wnnnnnwwn',
+  S: 'nnwnnnwwn',
+  T: 'nnnnwnwwn',
+  U: 'wwnnnnnnw',
+  V: 'nwwnnnnnw',
+  W: 'wwwnnnnnn',
+  X: 'nwnnwnnnw',
+  Y: 'wwnnwnnnn',
+  Z: 'nwwnwnnnn',
+  '-': 'nwnnnnwnw',
+  '.': 'wwnnnnwnn',
+  ' ': 'nwwnnnwnn',
+  '$': 'nwnwnwnnn',
+  '/': 'nwnwnnnwn',
+  '+': 'nwnnnwnwn',
+  '%': 'nnnwnwnwn',
+  '*': 'nwnnwnwnn',
+};
+
+export interface BarcodeBar {
+  x: number;
+  width: number;
+}
+
+export interface Code39Encoding {
+  normalizedText: string;
+  bars: BarcodeBar[];
+  totalWidth: number;
+}
+
+/** Deterministic pure-TS Code 39 1D barcode encoder for SVG rendering (zero external dependencies) */
+export function encodeCode39Bars(rawCode: string): Code39Encoding {
+  const sanitized = (rawCode || 'DOPI0001')
+    .toUpperCase()
+    .replace(/[^0-9A-Z\-. $/+%]/g, '')
+    .trim()
+    .slice(0, 24);
+  const normalizedText = sanitized.length > 0 ? sanitized : 'DOPI0001';
+  const framed = `*${normalizedText}*`;
+
+  const bars: BarcodeBar[] = [];
+  let cursor = 0;
+
+  for (let c = 0; c < framed.length; c++) {
+    const pattern = CODE39_PATTERNS[framed[c]] || CODE39_PATTERNS['-'];
+    for (let i = 0; i < pattern.length; i++) {
+      const unitWidth = pattern[i] === 'w' ? 3 : 1;
+      const isBar = i % 2 === 0;
+      if (isBar) {
+        bars.push({ x: cursor, width: unitWidth });
+      }
+      cursor += unitWidth;
+    }
+    // Inter-character narrow gap
+    if (c < framed.length - 1) {
+      cursor += 1;
+    }
+  }
+
+  return {
+    normalizedText,
+    bars,
+    totalWidth: Math.max(1, cursor),
+  };
+}
+
+export interface LiveTablePreviewItem {
+  id: string;
+  name: string;
+  quantity: number;
+  lineTotal: number;
+  variant?: string;
+}
+
+export interface TableLivePreviewSummary {
+  visibleItems: LiveTablePreviewItem[];
+  remainingLineCount: number;
+  totalQty: number;
+  subtotal: number;
+}
+
+/** Summarizes active (non-cancelled) order items for Visual Live Table Cards */
+export function summarizeTableLiveItems(
+  items: OrderItem[],
+  maxVisible = 3
+): TableLivePreviewSummary {
+  const active = items.filter((it) => !isItemCancelled(it));
+  let totalQty = 0;
+  let subtotal = 0;
+
+  const grouped: LiveTablePreviewItem[] = [];
+  for (const it of active) {
+    const qty = Math.max(0, it.quantity || 0);
+    const lineTotal = Math.round(it.unitPrice || 0) * qty;
+    totalQty += qty;
+    subtotal += lineTotal;
+
+    const variantParts: string[] = [];
+    if (it.size && it.size !== 'M') variantParts.push(`Size ${it.size}`);
+    if (it.toppings && it.toppings.length > 0) {
+      variantParts.push(it.toppings.map((tp) => `+${tp.name}`).join(', '));
+    }
+
+    grouped.push({
+      id: it.id,
+      name: it.menuItemName,
+      quantity: qty,
+      lineTotal,
+      variant: variantParts.length > 0 ? variantParts.join(' · ') : undefined,
+    });
+  }
+
+  const limit = Math.max(1, maxVisible);
+  return {
+    visibleItems: grouped.slice(0, limit),
+    remainingLineCount: Math.max(0, grouped.length - limit),
+    totalQty,
+    subtotal,
+  };
+}
+
+

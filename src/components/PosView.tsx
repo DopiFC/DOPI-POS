@@ -65,6 +65,8 @@ import {
   resolveLoyaltyConfig,
   resolveMenuItemPriceForChannel,
   resolveStoreToppings,
+  summarizeTableLiveItems,
+  type LiveTablePreviewItem,
 } from '../utils/posMath';
 import { ThermalReceiptModal } from './ThermalReceipt';
 
@@ -235,17 +237,31 @@ export function PosView({
   }, [selectedTable?.id, activeOrder?.channel]);
 
   const tableSummaryMap = useMemo(() => {
-    const map = new Map<string, { subtotal: number; itemCount: number; channel: SalesChannel }>();
+    const map = new Map<
+      string,
+      {
+        subtotal: number;
+        itemCount: number;
+        channel: SalesChannel;
+        visibleItems: LiveTablePreviewItem[];
+        remainingLineCount: number;
+        openedAt: number | null;
+      }
+    >();
     const orderMap = new Map(snapshot.orders.map((o) => [o.id, o]));
     for (const t of snapshot.tables) {
       if (!t.activeOrderId) continue;
-      const items = snapshot.orderItems.filter(
-        (it) => it.orderId === t.activeOrderId && !isItemCancelled(it)
-      );
-      const subtotal = items.reduce((s, it) => s + it.unitPrice * it.quantity, 0);
-      const itemCount = items.reduce((s, it) => s + it.quantity, 0);
+      const items = snapshot.orderItems.filter((it) => it.orderId === t.activeOrderId);
+      const preview = summarizeTableLiveItems(items, 3);
       const ord = orderMap.get(t.activeOrderId);
-      map.set(t.id, { subtotal, itemCount, channel: ord?.channel || 'dine_in' });
+      map.set(t.id, {
+        subtotal: preview.subtotal,
+        itemCount: preview.totalQty,
+        channel: ord?.channel || 'dine_in',
+        visibleItems: preview.visibleItems,
+        remainingLineCount: preview.remainingLineCount,
+        openedAt: t.openedAt || ord?.createdAt || null,
+      });
     }
     return map;
   }, [snapshot.tables, snapshot.orderItems, snapshot.orders]);
@@ -506,16 +522,16 @@ export function PosView({
     }
   }
 
-  function openCheckout() {
+  function openCheckoutForOrder(targetOrder: Order | null, targetItems: OrderItem[], fallbackChannel?: SalesChannel) {
     if (licenseLocked) {
       onRequestUpgrade();
       return;
     }
-    if (!activeOrder || activeOrderItems.filter((i) => !isItemCancelled(i)).length === 0) {
+    if (!targetOrder || targetItems.filter((i) => !isItemCancelled(i)).length === 0) {
       onNotify('warning', 'Bàn chưa có món nào để thanh toán.');
       return;
     }
-    setCheckoutChannel(activeOrder.channel || draftChannel || 'dine_in');
+    setCheckoutChannel(targetOrder.channel || fallbackChannel || 'dine_in');
     setDiscountType('percent');
     setDiscountValue('0');
     setSelectedPromo(null);
@@ -523,17 +539,40 @@ export function PosView({
     setPaymentMethod('cash');
     setCashReceived('');
     setMixedCash('');
-    setCustomerPhone(activeOrder.customerPhone || '');
-    setCustomerName(activeOrder.customerName || '');
+    setCustomerPhone(targetOrder.customerPhone || '');
+    setCustomerName(targetOrder.customerName || '');
     setCustomerSearch('');
-    setSelectedCustomerId(activeOrder.customerId);
-    setOrderNote(activeOrder.orderNote || '');
+    setSelectedCustomerId(targetOrder.customerId);
+    setOrderNote(targetOrder.orderNote || '');
     setQuickAddCusOpen(false);
     setPointsToRedeem(0);
     setSelectedLoyaltyRewardId(null);
     setDebtNote('');
     setQrImgError(false);
     setCheckoutOpen(true);
+  }
+
+  function openCheckout() {
+    openCheckoutForOrder(activeOrder, activeOrderItems, draftChannel);
+  }
+
+  function handleQuickCheckoutFromFloor(table: DiningTable) {
+    if (licenseLocked) {
+      onRequestUpgrade();
+      return;
+    }
+    const targetOrder = table.activeOrderId
+      ? snapshot.orders.find((o) => o.id === table.activeOrderId) || null
+      : null;
+    const targetItems = targetOrder
+      ? snapshot.orderItems.filter((it) => it.orderId === targetOrder.id)
+      : [];
+    const fallbackCh: SalesChannel =
+      table.zone === 'Mang về' || table.name.toLowerCase().includes('mang về') ? 'takeaway' : 'dine_in';
+
+    setSelectedTableId(table.id);
+    setMobilePane('menu');
+    openCheckoutForOrder(targetOrder, targetItems, fallbackCh);
   }
 
   async function handleQuickAddCustomer(e: FormEvent) {
@@ -886,49 +925,58 @@ export function PosView({
     const availableCount = snapshot.tables.length - servingCount - waitingPayCount;
 
     return (
-      <div className="space-y-4 sm:space-y-5 min-w-0">
-        {/* Zone Filter Bar & Quick Actions */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto no-scrollbar max-w-full">
-            {zones.map((zone) => (
-              <button
-                key={zone}
-                type="button"
-                onClick={() => setSelectedZone(zone)}
-                className={`px-3 h-8 text-xs font-semibold rounded-md transition-all whitespace-nowrap shrink-0 ${
-                  selectedZone === zone
-                    ? 'bg-white text-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.08)]'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {zone}
-              </button>
-            ))}
+      <div className="space-y-4 min-w-0">
+        {/* Mẫu 3 — Zone Filter (Row 1) & Live Counters + Quick Actions (Row 2) */}
+        <div className="space-y-2.5">
+          {/* Row 1: Smooth Horizontal-Scrolling Zone Tabs */}
+          <div className="flex items-center gap-1 p-1 bg-slate-100 border border-slate-200/70 rounded-xl overflow-x-auto no-scrollbar max-w-full">
+            {zones.map((zone) => {
+              const isSelected = selectedZone === zone;
+              return (
+                <button
+                  key={zone}
+                  type="button"
+                  onClick={() => setSelectedZone(zone)}
+                  className={`px-3.5 h-8 text-xs font-semibold rounded-lg transition-all whitespace-nowrap shrink-0 ${
+                    isSelected
+                      ? 'bg-white text-[#0F172A] shadow-[0_1px_2px_rgba(15,23,42,0.08)]'
+                      : 'text-slate-600 hover:text-[#0F172A]'
+                  }`}
+                >
+                  {zone}
+                </button>
+              );
+            })}
           </div>
 
-          <div className="flex items-center justify-between md:justify-end gap-2.5 flex-wrap">
-            <div className="flex items-center gap-2.5 text-xs font-medium text-slate-500 tabular-nums whitespace-nowrap">
-              <span className="inline-flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-slate-300" aria-hidden="true" />
-                Trống <strong className="text-slate-900">{availableCount}</strong>
+          {/* Row 2: Live Counters Left | Quick Actions Right */}
+          <div className="flex items-center justify-between gap-2.5 flex-wrap">
+            <div className="flex items-center gap-3 text-xs font-medium text-slate-600 tabular-nums whitespace-nowrap">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-slate-400" aria-hidden="true" />
+                <span>Trống</span>
+                <strong className="text-[#0F172A] font-bold">{availableCount}</strong>
               </span>
-              <span className="inline-flex items-center gap-1">
+              <span className="inline-flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-full bg-[#2563EB]" aria-hidden="true" />
-                Phục vụ <strong className="text-[#2563EB]">{servingCount}</strong>
+                <span>Phục vụ</span>
+                <strong className="text-[#2563EB] font-bold">{servingCount}</strong>
               </span>
               {waitingPayCount > 0 && (
-                <span className="inline-flex items-center gap-1">
+                <span className="inline-flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full bg-[#E11D48]" aria-hidden="true" />
-                  Chờ thu <strong className="text-[#E11D48]">{waitingPayCount}</strong>
+                  <span>Chờ thu</span>
+                  <strong className="text-[#E11D48] font-bold">{waitingPayCount}</strong>
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-2">
+
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 disabled={busy}
                 onClick={handleQuickTakeaway}
-                className="h-10 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[#0F172A] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
               >
                 <ShoppingBag className="w-3.5 h-3.5 text-[#2563EB]" aria-hidden="true" />
                 <span>Mang về</span>
@@ -937,7 +985,7 @@ export function PosView({
                 <button
                   type="button"
                   onClick={openAddTableModal}
-                  className="h-10 px-3.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                  className="h-9 px-3 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
                 >
                   <Plus className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>Thêm bàn</span>
@@ -947,124 +995,216 @@ export function PosView({
           </div>
         </div>
 
-        {/* Tables Grid (2-col mobile, 4-5 col desktop) */}
-        <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-5 gap-3">
+        {/* Mẫu 3 — Visual Live Cards Grid (1-col spacious on mobile, 2-col tablet, 3-col desktop, 4-col wide) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3.5 items-start">
           {filteredTables.map((table) => {
             const summary = tableSummaryMap.get(table.id);
             const isServing = table.status === 'serving';
             const isWaiting = table.status === 'waiting_payment';
+            const isActiveCard = Boolean(summary && (isServing || isWaiting));
 
-            const cardClass = isWaiting
-              ? 'bg-[#FFF1F2]/60 border-[#E11D48] hover:border-rose-700'
-              : isServing
-                ? 'bg-blue-50/40 border-[#2563EB] hover:border-blue-700'
-                : 'bg-white border-slate-200 hover:border-slate-400';
+            if (isActiveCard && summary) {
+              const accentBg = isWaiting ? 'bg-[#E11D48]' : 'bg-[#2563EB]';
+              const borderClass = isWaiting
+                ? 'border-[#E11D48] shadow-[0_2px_10px_rgba(225,29,72,0.10)]'
+                : 'border-[#2563EB] shadow-[0_2px_10px_rgba(37,99,235,0.10)]';
+              const badgeClass = isWaiting
+                ? 'bg-[#FFF1F2] text-[#E11D48] border border-rose-200/80'
+                : 'bg-blue-50 text-[#2563EB] border border-blue-200/80';
 
-            const dotClass = isWaiting
-              ? 'bg-[#E11D48]'
-              : isServing
-                ? 'bg-[#2563EB]'
-                : 'bg-slate-300';
+              return (
+                <div
+                  key={table.id}
+                  className={`rounded-xl border bg-white overflow-hidden flex flex-col justify-between transition-all ${borderClass}`}
+                >
+                  {/* Crisp Top Accent Bar */}
+                  <div className={`h-1 w-full ${accentBg}`} aria-hidden="true" />
 
-            const statusLabel = isWaiting
-              ? 'Chờ thu'
-              : isServing
-                ? 'Phục vụ'
-                : 'Trống';
+                  <div className="p-3.5 flex-1 flex flex-col gap-3">
+                    {/* Card Header: Table Name + Sitting Duration + Right-Aligned Subtotal */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedTableId(table.id);
+                        setMobilePane('menu');
+                      }}
+                      className="w-full text-left flex items-start justify-between gap-2.5 group"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="text-[15px] font-bold text-[#0F172A] group-hover:text-[#2563EB] transition-colors truncate">
+                            {table.name}
+                          </h3>
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold tabular-nums whitespace-nowrap shrink-0 ${badgeClass}`}
+                          >
+                            <Clock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                            <span>
+                              {isWaiting ? 'Chờ thu · ' : ''}
+                              {formatElapsedMinutes(summary.openedAt, nowTick)}
+                            </span>
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-1 truncate">
+                          {table.zone}
+                          {summary.channel !== 'dine_in'
+                            ? ` · ${getSalesChannelLabel(summary.channel)}`
+                            : ` · ${table.seats} ghế`}
+                        </p>
+                      </div>
 
-            const statusTextClass = isWaiting
-              ? 'text-[#E11D48]'
-              : isServing
-                ? 'text-[#2563EB]'
-                : 'text-slate-500';
+                      <div className="text-right shrink-0">
+                        <p className="text-[16px] font-extrabold font-mono tabular-nums text-[#0F172A] leading-tight">
+                          {formatVnd(summary.subtotal)}
+                        </p>
+                        <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                          {summary.itemCount} món
+                        </p>
+                      </div>
+                    </button>
 
+                    {/* Card Body: Live Order Preview (2–3 items at a glance) */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedTableId(table.id);
+                        setMobilePane('ticket');
+                      }}
+                      className="w-full text-left rounded-lg bg-[#F8FAFC] border border-slate-100 hover:border-slate-200 px-3 py-2.5 space-y-1.5 transition-colors flex-1"
+                    >
+                      {summary.visibleItems.length === 0 ? (
+                        <p className="text-xs text-slate-400 italic">Đang mở bàn, chưa có món...</p>
+                      ) : (
+                        <>
+                          {summary.visibleItems.map((it) => (
+                            <div
+                              key={it.id}
+                              className="flex items-baseline justify-between gap-2 text-xs leading-snug"
+                            >
+                              <div className="flex items-baseline gap-1.5 min-w-0">
+                                <span className="font-mono font-bold text-[#2563EB] tabular-nums shrink-0">
+                                  {it.quantity}x
+                                </span>
+                                <span className="font-medium text-slate-800 truncate">
+                                  {it.name}
+                                  {it.variant ? (
+                                    <span className="text-[11px] text-slate-400 font-normal">
+                                      {' '}
+                                      ({it.variant})
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </div>
+                              <span className="font-mono text-[11px] font-semibold text-slate-500 tabular-nums shrink-0">
+                                {formatVnd(it.lineTotal)}
+                              </span>
+                            </div>
+                          ))}
+                          {summary.remainingLineCount > 0 && (
+                            <p className="text-[11px] font-semibold text-[#2563EB] pt-0.5">
+                              +{summary.remainingLineCount} món khác...
+                            </p>
+                          )}
+                        </>
+                      )}
+                    </button>
+
+                    {/* Card Footer: 1-Tap Side-by-Side Actions */}
+                    <div className="grid grid-cols-2 gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedTableId(table.id);
+                          setMobilePane('menu');
+                        }}
+                        className="h-9 px-2.5 rounded-lg border border-blue-200 bg-blue-50/75 hover:bg-blue-100/80 text-[#2563EB] text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
+                      >
+                        <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>Gọi thêm</span>
+                      </button>
+
+                      {canCheckout ? (
+                        <button
+                          type="button"
+                          onClick={() => handleQuickCheckoutFromFloor(table)}
+                          className="h-9 px-2.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                        >
+                          <Receipt className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>Thu tiền</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedTableId(table.id);
+                            setMobilePane('ticket');
+                          }}
+                          className="h-9 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                        >
+                          <Receipt className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>Xem phiếu</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            }
+
+            // Empty Table Card (Fintech Minimal white hairline card)
             return (
-              <button
+              <div
                 key={table.id}
-                type="button"
-                onClick={() => {
-                  setSelectedTableId(table.id);
-                  setMobilePane('menu');
-                }}
-                className={`text-left p-3.5 rounded-xl border transition-all min-h-[124px] flex flex-col justify-between shadow-[0_1px_2px_rgba(15,23,42,0.04)] active:scale-[0.99] ${cardClass}`}
+                className="rounded-xl border border-[#E2E8F0] bg-white hover:border-slate-300 p-3.5 flex flex-col justify-between gap-3.5 transition-all shadow-[0_1px_2px_rgba(15,23,42,0.03)] min-w-0"
               >
-                <div className="flex items-start justify-between gap-1.5 min-w-0">
+                <div className="flex items-start justify-between gap-2 min-w-0">
                   <div className="min-w-0">
-                    <p className="text-[15px] font-bold text-slate-900 truncate">{table.name}</p>
-                    <p className="text-[11px] text-slate-500 mt-0.5 truncate">
+                    <h3 className="text-[15px] font-bold text-[#0F172A] truncate">{table.name}</h3>
+                    <p className="text-xs text-slate-500 mt-0.5 truncate">
                       {table.zone} · {table.seats} ghế
                     </p>
                   </div>
-                  <span className={`inline-flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap shrink-0 ${statusTextClass}`}>
-                    <span className={`w-1.5 h-1.5 rounded-full ${dotClass}`} aria-hidden="true" />
-                    {statusLabel}
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[11px] font-semibold whitespace-nowrap shrink-0">
+                    <span className="w-1.5 h-1.5 rounded-full bg-slate-400" aria-hidden="true" />
+                    Trống
                   </span>
                 </div>
 
-                {summary && (isServing || isWaiting) ? (
-                  <div className="mt-3 pt-2.5 border-t border-slate-200/70 flex items-end justify-between gap-1.5">
-                    <div className="text-[11px] text-slate-600 space-y-0.5 min-w-0">
-                      <p className="flex items-center gap-1 tabular-nums">
-                        <Clock className="w-3 h-3 text-slate-400 shrink-0" aria-hidden="true" />
-                        <span className="truncate">{formatElapsedMinutes(table.openedAt, nowTick)}</span>
-                      </p>
-                      <p className="text-[11px] text-slate-500 truncate">
-                        {summary.itemCount} món
-                        {summary.channel !== 'dine_in' ? ` · ${getSalesChannelLabel(summary.channel)}` : ''}
-                      </p>
+                <div className="flex items-center gap-1.5 pt-2 border-t border-slate-100 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedTableId(table.id);
+                      setMobilePane('menu');
+                    }}
+                    className="flex-1 min-w-0 h-9 px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-[#0F172A] hover:text-white hover:border-[#0F172A] text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate">Mở bàn / Gọi món</span>
+                  </button>
+
+                  {isOwner && (
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        aria-label={`Sửa ${table.name}`}
+                        onClick={() => openEditTableModal(table)}
+                        className="w-8 h-9 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-400 hover:text-slate-700 flex items-center justify-center transition-colors"
+                      >
+                        <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Xóa ${table.name}`}
+                        onClick={() => handleDeleteTable(table)}
+                        className="w-8 h-9 rounded-lg border border-slate-200 bg-white hover:bg-[#FFF1F2] hover:border-rose-200 text-slate-400 hover:text-[#E11D48] flex items-center justify-center transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
                     </div>
-                    <p className="text-sm sm:text-[15px] font-bold font-mono tabular-nums text-[#0F172A] shrink-0">
-                      {formatVnd(summary.subtotal)}
-                    </p>
-                  </div>
-                ) : (
-                  <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-400">
-                    <span>Chạm mở bàn</span>
-                    {isOwner ? (
-                      <span className="inline-flex items-center gap-0.5">
-                        <span
-                          role="button"
-                          tabIndex={0}
-                          aria-label={`Sửa ${table.name}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openEditTableModal(table);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.stopPropagation();
-                              openEditTableModal(table);
-                            }
-                          }}
-                          className="p-1.5 rounded-md hover:bg-slate-100 text-slate-400 hover:text-slate-700"
-                        >
-                          <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                        </span>
-                        <span
-                          role="button"
-                          tabIndex={0}
-                          aria-label={`Xóa ${table.name}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleDeleteTable(table);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.stopPropagation();
-                              handleDeleteTable(table);
-                            }
-                          }}
-                          className="p-1.5 rounded-md hover:bg-rose-50 text-slate-400 hover:text-[#E11D48]"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                        </span>
-                      </span>
-                    ) : (
-                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                  </div>
-                )}
-              </button>
+                  )}
+                </div>
+              </div>
             );
           })}
         </div>

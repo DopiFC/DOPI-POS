@@ -159,6 +159,8 @@ export interface DopiBackend {
         | 'address'
         | 'phone'
         | 'receiptFooter'
+        | 'wifiName'
+        | 'wifiPassword'
         | 'logoBase64'
         | 'quickReplies'
         | 'bank'

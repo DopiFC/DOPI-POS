@@ -3,6 +3,12 @@ interface Html2CanvasOptions {
   scale?: number;
   useCORS?: boolean;
   logging?: boolean;
+  scrollX?: number;
+  scrollY?: number;
+  width?: number;
+  height?: number;
+  windowWidth?: number;
+  windowHeight?: number;
   onclone?: (clonedDoc: Document) => void;
 }
 

@@ -22,9 +22,11 @@ import {
   computeStoreLicenseState,
   computeToppingCogs,
   computeVietQrUrl,
+  encodeCode39Bars,
   evaluateLoyaltyReward,
   evaluatePromotionDiscount,
   extendLicenseExpiry,
+  formatCompactLicenseRemaining,
   formatInvoiceAmount,
   generateNextCode,
   generateStoreCode,
@@ -36,6 +38,7 @@ import {
   resolveMenuItemPriceForChannel,
   resolveStoreToppings,
   suggestPartnerChannelPrice,
+  summarizeTableLiveItems,
 } from './posMath';
 import {
   DOPI_INCOME_APP_URL,
@@ -752,6 +755,75 @@ test('configurable loyalty reward milestones evaluate Free Up Size, Free Topping
   assert.equal(freeItem.eligible, true);
   assert.equal(freeItem.discountAmount, 35000);
 });
+
+test('formatCompactLicenseRemaining renders single-line mobile countdown accurately', () => {
+  assert.equal(formatCompactLicenseRemaining(0), 'Hết hạn');
+  assert.equal(formatCompactLicenseRemaining(-5000), 'Hết hạn');
+  assert.equal(formatCompactLicenseRemaining(365 * 86400 * 1000 + 3600 * 1000), 'Còn 365 ngày');
+  assert.equal(formatCompactLicenseRemaining(1 * 86400 * 1000), 'Còn 1 ngày');
+  assert.equal(formatCompactLicenseRemaining(5 * 3600 * 1000 + 12 * 60 * 1000 + 9 * 1000), 'Còn 05:12:09');
+});
+
+test('encodeCode39Bars produces deterministic Code 39 barcode bars with sanitization', () => {
+  const encoded = encodeCode39Bars('hd-0042');
+  assert.equal(encoded.normalizedText, 'HD-0042');
+  assert.ok(encoded.bars.length > 20);
+  assert.ok(encoded.totalWidth > 80);
+  // Every bar must fit within totalWidth and have positive width (1 or 3)
+  for (const bar of encoded.bars) {
+    assert.ok(bar.width === 1 || bar.width === 3);
+    assert.ok(bar.x >= 0 && bar.x + bar.width <= encoded.totalWidth);
+  }
+
+  // Empty or invalid input falls back cleanly
+  const fallback = encodeCode39Bars('!!!');
+  assert.equal(fallback.normalizedText, 'DOPI0001');
+  assert.ok(fallback.bars.length > 20);
+});
+
+test('summarizeTableLiveItems filters cancelled items and caps preview lines at 3', () => {
+  const mkItem = (id: string, name: string, qty: number, price: number, status: 'active' | 'cancelled' = 'active', size: 'S' | 'M' | 'L' = 'M') => ({
+    id,
+    orderId: 'o1',
+    tableId: 't1',
+    tableName: 'Bàn 01',
+    menuItemId: id,
+    menuItemName: name,
+    quantity: qty,
+    basePrice: price,
+    unitPrice: price,
+    unitCogs: 10000,
+    size,
+    sugar: '100%',
+    ice: 'Bình thường',
+    toppings: [],
+    note: '',
+    status,
+    orderedByName: 'An',
+    orderedByRole: 'owner' as const,
+    orderedAt: 1000,
+    updatedAt: 1000,
+  });
+
+  const summary = summarizeTableLiveItems(
+    [
+      mkItem('i1', 'Cà phê sữa đá', 2, 29000, 'active', 'L'),
+      mkItem('i2', 'Trà đào cam sả', 1, 35000),
+      mkItem('i3', 'Bánh tráng tỏi', 1, 25000),
+      mkItem('i4', 'Trà sữa truyền thống', 3, 32000),
+      mkItem('i5', 'Món đã hủy', 2, 40000, 'cancelled'),
+    ],
+    3
+  );
+
+  assert.equal(summary.visibleItems.length, 3);
+  assert.equal(summary.remainingLineCount, 1);
+  assert.equal(summary.totalQty, 7);
+  assert.equal(summary.subtotal, 2 * 29000 + 35000 + 25000 + 3 * 32000);
+  assert.equal(summary.visibleItems[0].variant, 'Size L');
+  assert.equal(summary.visibleItems[1].variant, undefined);
+});
+
 
 
 

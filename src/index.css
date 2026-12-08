@@ -134,7 +134,7 @@
     inset: 0 auto auto 0 !important;
     width: 100% !important;
     max-width: 148mm !important;
-    padding: 6mm !important;
+    padding: 0 !important;
     margin: 0 !important;
     background: #ffffff !important;
     color: #000000 !important;
@@ -142,23 +142,40 @@
     font-size: 12px !important;
     line-height: 1.45 !important;
     box-shadow: none !important;
+    filter: none !important;
     border: none !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
 
+  #dopi-thermal-receipt .receipt-serrated-edge {
+    display: none !important;
+  }
+
+  #dopi-thermal-receipt .receipt-paper-body {
+    border: none !important;
+    padding: 5mm !important;
+    background: #ffffff !important;
+  }
+
   #dopi-thermal-receipt.receipt-k80 {
     width: 80mm !important;
     max-width: 80mm !important;
-    padding: 3mm !important;
     font-size: 11px !important;
+  }
+
+  #dopi-thermal-receipt.receipt-k80 .receipt-paper-body {
+    padding: 3mm !important;
   }
 
   #dopi-thermal-receipt.receipt-k58 {
     width: 58mm !important;
     max-width: 58mm !important;
-    padding: 2mm !important;
     font-size: 10px !important;
+  }
+
+  #dopi-thermal-receipt.receipt-k58 .receipt-paper-body {
+    padding: 2mm !important;
   }
 
   @page {
