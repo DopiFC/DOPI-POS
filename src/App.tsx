@@ -161,10 +161,28 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
   }
 }
 
+function AppRouteGate() {
+  const [guestRoute, setGuestRoute] = useState<{ store: string; table: string } | null>(() =>
+    typeof window !== 'undefined' ? parseGuestQrHash(window.location.hash) : null
+  );
+
+  useEffect(() => {
+    const syncGuestHash = () => setGuestRoute(parseGuestQrHash(window.location.hash));
+    window.addEventListener('hashchange', syncGuestHash);
+    return () => window.removeEventListener('hashchange', syncGuestHash);
+  }, []);
+
+  if (guestRoute) {
+    return <GuestMenuView storeIdentifier={guestRoute.store} tableId={guestRoute.table} />;
+  }
+
+  return <AppInner />;
+}
+
 export default function App() {
   return (
     <AppErrorBoundary>
-      <AppInner />
+      <AppRouteGate />
     </AppErrorBoundary>
   );
 }
@@ -313,9 +331,6 @@ const MobileLicenseBanner = memo(function MobileLicenseBanner({
 });
 
 function AppInner() {
-  const [guestRoute, setGuestRoute] = useState<{ store: string; table: string } | null>(() =>
-    typeof window !== 'undefined' ? parseGuestQrHash(window.location.hash) : null
-  );
   const [booting, setBooting] = useState(true);
   const [session, setSession] = useState<AuthSession | null>(null);
   const [snapshot, setSnapshot] = useState<StoreSnapshot | null>(null);
@@ -337,12 +352,6 @@ function AppInner() {
   const firstSnapshotRef = useRef(true);
   const seenAnnouncementIdsRef = useRef<Set<string>>(new Set());
   const firstAnnouncementsRef = useRef(true);
-
-  useEffect(() => {
-    const syncGuestHash = () => setGuestRoute(parseGuestQrHash(window.location.hash));
-    window.addEventListener('hashchange', syncGuestHash);
-    return () => window.removeEventListener('hashchange', syncGuestHash);
-  }, []);
 
   const pushToast = useCallback(
     (kind: ToastKind, title: string, description?: string, orderId?: string) => {
@@ -655,10 +664,6 @@ function AppInner() {
     setSnapshot(null);
     window.location.hash = '';
   }, []);
-
-  if (guestRoute) {
-    return <GuestMenuView storeIdentifier={guestRoute.store} tableId={guestRoute.table} />;
-  }
 
   if (booting) {
     return (

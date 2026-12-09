@@ -587,4 +587,5 @@ export interface StoreSnapshot {
   qrOrders: QrOrder[];
   timeLogs: TimeLog[];
   fixedCosts: FixedCostItem[];
+  missingRulesCollections?: ('qr_orders' | 'time_logs' | 'fixed_costs')[];
 }

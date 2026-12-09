@@ -1,4 +1,5 @@
 export type OptionalRuleCollection = 'qr_orders' | 'time_logs' | 'fixed_costs';
+export type FirebaseWriteContext = 'guest_menu' | 'qr_order' | 'time_log' | 'fixed_cost';
 
 const OPTIONAL_COLLECTION_LABELS: Record<OptionalRuleCollection, string> = {
   qr_orders: 'Đơn QR tại bàn (qr_orders)',
@@ -27,6 +28,12 @@ export function isPermissionErrorText(text: string): boolean {
     lower.includes('insufficient permissions') ||
     lower.includes('permission')
   );
+}
+
+export function isPermissionError(err: unknown): boolean {
+  const code = typeof (err as { code?: unknown })?.code === 'string' ? (err as { code: string }).code : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return isPermissionErrorText(`${code} ${msg}`);
 }
 
 export function extractOptionalRuleCollection(path?: string | null): OptionalRuleCollection | null {
@@ -97,4 +104,35 @@ export function describeSyncError(raw: string): DescribedSyncError {
 
 export function formatSyncErrorMessage(raw: string): string {
   return describeSyncError(raw).message;
+}
+
+export function mapFirebaseWritePermissionError(
+  err: unknown,
+  context: FirebaseWriteContext,
+  databaseId?: string
+): Error {
+  if (!isPermissionError(err)) {
+    return err instanceof Error ? err : new Error(String(err || 'Thao tác Firebase thất bại.'));
+  }
+
+  const dbHint = databaseId ? ` (database: ${databaseId})` : '';
+
+  switch (context) {
+    case 'guest_menu':
+      return new Error(
+        `Không thể đọc dữ liệu thực đơn bàn do thiếu quyền Firestore Rules${dbHint}. Vui lòng báo nhân viên kiểm tra mã QR hoặc cài đặt Firebase.`
+      );
+    case 'qr_order':
+      return new Error(
+        `Chưa bật quyền nhận đơn QR trên Firebase${dbHint}: Chủ quán cần Publish file firestore.rules mới trong Firebase Console -> Firestore Database -> Rules. Trong lúc chờ, quý khách vui lòng báo nhân viên gọi món giúp!`
+      );
+    case 'time_log':
+      return new Error(
+        `Chưa cập nhật Firestore Rules cho phân hệ Chấm công (time_logs)${dbHint}. Chủ quán vui lòng Publish file firestore.rules mới trong Firebase Console.`
+      );
+    case 'fixed_cost':
+      return new Error(
+        `Chưa cập nhật Firestore Rules cho phân hệ Chi phí cố định (fixed_costs)${dbHint}. Chủ quán vui lòng Publish file firestore.rules mới trong Firebase Console.`
+      );
+  }
 }

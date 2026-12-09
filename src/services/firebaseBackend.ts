@@ -109,6 +109,11 @@ import {
   computeShiftDurationMinutes,
   computeShiftEstimatedPay,
 } from '../utils/posFeatureMath';
+import {
+  isPermissionError,
+  mapFirebaseWritePermissionError,
+  type OptionalRuleCollection,
+} from '../utils/syncErrors';
 import type {
   AddOrderItemPayload,
   AdjustStockPayload,
@@ -816,6 +821,7 @@ class FirebaseBackend implements DopiBackend {
     let qrOrders: QrOrder[] = [];
     let timeLogs: TimeLog[] = [];
     let fixedCosts: FixedCostItem[] = [];
+    const missingRules = new Set<OptionalRuleCollection>();
 
     let disposed = false;
     let hasEmittedInitial = false;
@@ -853,9 +859,10 @@ class FirebaseBackend implements DopiBackend {
         staff: [...staff],
         shifts: [...shifts].sort((a, b) => b.openedAt - a.openedAt),
         auditLogs: [...auditLogs].sort((a, b) => b.createdAt - a.createdAt),
-        qrOrders: [...qrOrders].sort((a, b) => b.createdAt - a.createdAt),
+        qrOrders: [...qrOrders].sort((a, b) => a.createdAt - b.createdAt),
         timeLogs: [...timeLogs].sort((a, b) => b.checkIn - a.checkIn),
         fixedCosts: [...fixedCosts],
+        missingRulesCollections: Array.from(missingRules),
       });
     };
 
@@ -878,6 +885,21 @@ class FirebaseBackend implements DopiBackend {
         onError?.(wrapped instanceof Error ? wrapped : err);
       }
     };
+
+    const handleOptionalErr =
+      (col: OptionalRuleCollection, path: string, resetSlice: () => void) => (err: Error) => {
+        resetSlice();
+        if (isPermissionError(err)) {
+          missingRules.add(col);
+          console.warn(
+            `[DOPI POS] Phân hệ "${col}" (${path}) chưa có quyền Firestore Rules trên database "${firebaseConfig.firestoreDatabaseId}". Hãy Publish firestore.rules mới trong Firebase Console.`
+          );
+          emit();
+          return;
+        }
+        emit();
+        handleErr(path, OperationType.LIST)(err);
+      };
 
     const isOwnerLike = role === 'owner' || role === 'super_admin';
 
@@ -954,14 +976,13 @@ class FirebaseBackend implements DopiBackend {
       onSnapshot(
         query(collection(db, 'stores', storeId, 'qr_orders'), orderBy('createdAt', 'desc'), limit(60)),
         (s) => {
+          missingRules.delete('qr_orders');
           qrOrders = s.docs.map((d) => d.data() as QrOrder);
           emit();
         },
-        (err) => {
+        handleOptionalErr('qr_orders', `stores/${storeId}/qr_orders`, () => {
           qrOrders = [];
-          emit();
-          handleErr(`stores/${storeId}/qr_orders`, OperationType.LIST)(err);
-        }
+        })
       ),
     ];
 
@@ -970,14 +991,13 @@ class FirebaseBackend implements DopiBackend {
         onSnapshot(
           query(collection(db, 'stores', storeId, 'time_logs'), where('staffId', '==', staffId), limit(60)),
           (s) => {
+            missingRules.delete('time_logs');
             timeLogs = s.docs.map((d) => d.data() as TimeLog);
             emit();
           },
-          (err) => {
+          handleOptionalErr('time_logs', `stores/${storeId}/time_logs`, () => {
             timeLogs = [];
-            emit();
-            handleErr(`stores/${storeId}/time_logs`, OperationType.LIST)(err);
-          }
+          })
         )
       );
     }
@@ -1066,26 +1086,24 @@ class FirebaseBackend implements DopiBackend {
         onSnapshot(
           query(collection(db, 'stores', storeId, 'time_logs'), orderBy('checkIn', 'desc'), limit(300)),
           (s) => {
+            missingRules.delete('time_logs');
             timeLogs = s.docs.map((d) => d.data() as TimeLog);
             emit();
           },
-          (err) => {
+          handleOptionalErr('time_logs', `stores/${storeId}/time_logs`, () => {
             timeLogs = [];
-            emit();
-            handleErr(`stores/${storeId}/time_logs`, OperationType.LIST)(err);
-          }
+          })
         ),
         onSnapshot(
           collection(db, 'stores', storeId, 'fixed_costs'),
           (s) => {
+            missingRules.delete('fixed_costs');
             fixedCosts = s.docs.map((d) => d.data() as FixedCostItem);
             emit();
           },
-          (err) => {
+          handleOptionalErr('fixed_costs', `stores/${storeId}/fixed_costs`, () => {
             fixedCosts = [];
-            emit();
-            handleErr(`stores/${storeId}/fixed_costs`, OperationType.LIST)(err);
-          }
+          })
         ),
         onSnapshot(
           query(collection(db, 'stores', storeId, 'audit_logs'), orderBy('createdAt', 'desc'), limit(200)),
@@ -2900,7 +2918,8 @@ class FirebaseBackend implements DopiBackend {
   async loadGuestStoreMenu(storeIdentifier: string, tableId: string): Promise<GuestStoreMenuData> {
     const { db } = this.ensureInit();
     const rawIdent = storeIdentifier.trim();
-    if (!rawIdent || !tableId.trim()) {
+    const cleanTableId = tableId.trim();
+    if (!rawIdent || !cleanTableId) {
       throw new Error('Liên kết QR không hợp lệ hoặc thiếu thông tin bàn.');
     }
 
@@ -2926,22 +2945,31 @@ class FirebaseBackend implements DopiBackend {
       throw new Error('Không tìm thấy thông tin quán từ mã QR này.');
     }
 
+    const canonicalStoreId = storeSnap.id;
     const storeData = storeSnap.data() as StoreProfile;
-    const [tableSnap, menuSnap] = await Promise.all([
-      getDoc(doc(db, 'stores', resolvedStoreId, 'tables', tableId)),
-      getDocs(collection(db, 'stores', resolvedStoreId, 'menu_items')),
-    ]);
+
+    let tableSnap;
+    let menuSnap;
+    try {
+      [tableSnap, menuSnap] = await Promise.all([
+        getDoc(doc(db, 'stores', canonicalStoreId, 'tables', cleanTableId)),
+        getDocs(collection(db, 'stores', canonicalStoreId, 'menu_items')),
+      ]);
+    } catch (err) {
+      throw mapFirebaseWritePermissionError(err, 'guest_menu', firebaseConfig.firestoreDatabaseId);
+    }
 
     if (!tableSnap.exists()) {
       throw new Error('Bàn này không còn tồn tại hoặc đã được thay đổi.');
     }
     const table = tableSnap.data() as DiningTable;
+    const canonicalTableId = tableSnap.id;
 
     // Chỉ trả về thông tin menu công khai, tuyệt đối không lộ dữ liệu doanh thu/nhân sự/cài đặt nội bộ
     const sanitizedMenu: MenuItem[] = menuSnap.docs.map((d) => {
       const m = d.data() as MenuItem;
       return {
-        id: m.id,
+        id: m.id || d.id,
         sku: m.sku,
         name: m.name,
         category: m.category,
@@ -2960,12 +2988,12 @@ class FirebaseBackend implements DopiBackend {
     });
 
     return {
-      storeId: storeData.id || resolvedStoreId,
+      storeId: canonicalStoreId,
       storeCode: storeData.storeCode,
       storeName: storeData.name,
       storeAddress: storeData.address,
       storePhone: storeData.phone,
-      tableId: table.id,
+      tableId: canonicalTableId,
       tableName: table.name,
       menuItems: sanitizedMenu,
       toppings: resolveStoreToppings(storeData.toppings),
@@ -2978,21 +3006,35 @@ class FirebaseBackend implements DopiBackend {
       throw new Error('Vui lòng chọn ít nhất 1 món trước khi gửi.');
     }
 
-    const [storeSnap, tableSnap, menuSnap] = await Promise.all([
-      getDoc(doc(db, 'stores', payload.storeId)),
-      getDoc(doc(db, 'stores', payload.storeId, 'tables', payload.tableId)),
-      getDocs(collection(db, 'stores', payload.storeId, 'menu_items')),
-    ]);
+    let storeSnap;
+    let tableSnap;
+    let menuSnap;
+    try {
+      [storeSnap, tableSnap, menuSnap] = await Promise.all([
+        getDoc(doc(db, 'stores', payload.storeId)),
+        getDoc(doc(db, 'stores', payload.storeId, 'tables', payload.tableId)),
+        getDocs(collection(db, 'stores', payload.storeId, 'menu_items')),
+      ]);
+    } catch (err) {
+      throw mapFirebaseWritePermissionError(err, 'qr_order', firebaseConfig.firestoreDatabaseId);
+    }
 
     if (!storeSnap.exists()) throw new Error('Không tìm thấy cửa hàng.');
     if (!tableSnap.exists()) throw new Error('Bàn này không còn tồn tại.');
 
+    const canonicalStoreId = storeSnap.id;
+    const canonicalTableId = tableSnap.id;
     const storeData = storeSnap.data() as StoreProfile;
     const table = tableSnap.data() as DiningTable;
-    const menuMap = new Map(menuSnap.docs.map((d) => [d.id, d.data() as MenuItem]));
+    const menuMap = new Map<string, MenuItem>();
+    menuSnap.docs.forEach((d) => {
+      const m = d.data() as MenuItem;
+      menuMap.set(d.id, m);
+      if (m.id) menuMap.set(m.id, m);
+    });
     const toppingsMap = new Map(resolveStoreToppings(storeData.toppings).map((t) => [t.id, t]));
 
-    const cleanItems = payload.items.map((raw) => {
+    const cleanItems = payload.items.slice(0, 50).map((raw) => {
       const menuItem = menuMap.get(raw.menuItemId);
       if (!menuItem || !menuItem.available) {
         throw new Error(`Món "${raw.menuItemName}" hiện đã tạm hết hàng.`);
@@ -3003,7 +3045,7 @@ class FirebaseBackend implements DopiBackend {
       const quantity = Math.max(1, Math.min(99, Math.round(raw.quantity || 1)));
       const unitPrice = computeItemUnitPrice(menuItem.price, raw.size, menuItem.isDrink, cleanToppings);
       return stripUndefined({
-        menuItemId: menuItem.id,
+        menuItemId: menuItem.id || raw.menuItemId,
         menuItemName: menuItem.name,
         category: menuItem.category,
         unit: menuItem.unit || (menuItem.isDrink ? 'Ly' : 'Phần'),
@@ -3021,12 +3063,13 @@ class FirebaseBackend implements DopiBackend {
     });
 
     const id = generateId('qro');
-    const estimatedTotal = cleanItems.reduce((s, it) => s + it.lineTotal, 0);
+    const estimatedTotal = Math.max(0, cleanItems.reduce((s, it) => s + it.lineTotal, 0));
+    const safeTableName = (table.name || payload.tableName || 'Bàn khách').trim().slice(0, 80) || 'Bàn khách';
     const record = stripUndefined({
       id,
-      storeId: payload.storeId,
-      tableId: table.id,
-      tableName: table.name,
+      storeId: canonicalStoreId,
+      tableId: canonicalTableId,
+      tableName: safeTableName,
       guestNote: (payload.guestNote || '').trim().slice(0, 160) || undefined,
       items: cleanItems,
       estimatedTotal,
@@ -3034,7 +3077,11 @@ class FirebaseBackend implements DopiBackend {
       createdAt: Date.now(),
     }) as QrOrder;
 
-    await setDoc(doc(db, 'stores', payload.storeId, 'qr_orders', id), record);
+    try {
+      await setDoc(doc(db, 'stores', canonicalStoreId, 'qr_orders', id), record);
+    } catch (err) {
+      throw mapFirebaseWritePermissionError(err, 'qr_order', firebaseConfig.firestoreDatabaseId);
+    }
     return record;
   }
 
@@ -3273,19 +3320,28 @@ class FirebaseBackend implements DopiBackend {
 
   async checkInStaff(storeId: string, actor: AuthSession): Promise<TimeLog> {
     const { db } = this.ensureInit();
-    const existingSnap = await getDocs(
-      query(collection(db, 'stores', storeId, 'time_logs'), where('staffId', '==', actor.uid), limit(25))
-    );
+    let existingSnap;
+    try {
+      existingSnap = await getDocs(
+        query(collection(db, 'stores', storeId, 'time_logs'), where('staffId', '==', actor.uid), limit(25))
+      );
+    } catch (err) {
+      throw mapFirebaseWritePermissionError(err, 'time_log', firebaseConfig.firestoreDatabaseId);
+    }
     const openDoc = existingSnap.docs
       .map((d) => d.data() as TimeLog)
       .find((t) => t.checkOut === null);
     if (openDoc) return openDoc;
 
+    const credentialHash =
+      actor.staffCredentialHash ||
+      (actor.email && actor.phone ? hashStaffCredential(actor.email, actor.phone, storeId) : undefined);
+
     // Lấy mức lương mới nhất nếu có trên staff_lookup
     let wageType = actor.wageType || 'hourly';
     let wageRate = Math.max(0, Number(actor.wageRate) || 0);
-    if (actor.staffCredentialHash) {
-      const lookup = await getDoc(doc(db, 'staff_lookup', actor.staffCredentialHash)).catch(() => null);
+    if (credentialHash) {
+      const lookup = await getDoc(doc(db, 'staff_lookup', credentialHash)).catch(() => null);
       if (lookup?.exists()) {
         const d = lookup.data();
         wageType = d.wageType === 'per_shift' ? 'per_shift' : 'hourly';
@@ -3301,7 +3357,7 @@ class FirebaseBackend implements DopiBackend {
       staffId: actor.uid,
       staffName: actor.name,
       staffRole: actor.role === 'cashier' ? 'cashier' : 'order',
-      staffCredentialHash: actor.staffCredentialHash,
+      staffCredentialHash: credentialHash,
       checkIn: now,
       checkOut: null,
       totalMinutes: 0,
@@ -3312,22 +3368,36 @@ class FirebaseBackend implements DopiBackend {
       updatedAt: now,
     }) as TimeLog;
 
-    await setDoc(doc(db, 'stores', storeId, 'time_logs', id), log);
+    try {
+      await setDoc(doc(db, 'stores', storeId, 'time_logs', id), log);
+    } catch (err) {
+      throw mapFirebaseWritePermissionError(err, 'time_log', firebaseConfig.firestoreDatabaseId);
+    }
     return log;
   }
 
   async checkOutStaff(storeId: string, timeLogId: string, actor: AuthSession): Promise<TimeLog> {
     const { db } = this.ensureInit();
     const ref = doc(db, 'stores', storeId, 'time_logs', timeLogId);
-    const snap = await getDoc(ref);
+    let snap;
+    try {
+      snap = await getDoc(ref);
+    } catch (err) {
+      throw mapFirebaseWritePermissionError(err, 'time_log', firebaseConfig.firestoreDatabaseId);
+    }
     if (!snap.exists()) throw new Error('Không tìm thấy phiên chấm công đang mở.');
     const existing = snap.data() as TimeLog;
     if (existing.checkOut !== null) return existing;
 
+    const credentialHash =
+      existing.staffCredentialHash ||
+      actor.staffCredentialHash ||
+      (actor.email && actor.phone ? hashStaffCredential(actor.email, actor.phone, storeId) : undefined);
+
     let wageType = existing.wageType || actor.wageType || 'hourly';
     let wageRate = Math.max(0, Number(existing.wageRate ?? actor.wageRate ?? 0));
-    if (actor.staffCredentialHash) {
-      const lookup = await getDoc(doc(db, 'staff_lookup', actor.staffCredentialHash)).catch(() => null);
+    if (credentialHash) {
+      const lookup = await getDoc(doc(db, 'staff_lookup', credentialHash)).catch(() => null);
       if (lookup?.exists()) {
         const d = lookup.data();
         wageType = d.wageType === 'per_shift' ? 'per_shift' : 'hourly';
@@ -3346,11 +3416,15 @@ class FirebaseBackend implements DopiBackend {
       wageType,
       wageRate,
       estimatedPay,
-      staffCredentialHash: existing.staffCredentialHash || actor.staffCredentialHash,
+      staffCredentialHash: credentialHash,
       updatedAt: now,
     }) as TimeLog;
 
-    await setDoc(ref, updated, { merge: true });
+    try {
+      await setDoc(ref, updated, { merge: true });
+    } catch (err) {
+      throw mapFirebaseWritePermissionError(err, 'time_log', firebaseConfig.firestoreDatabaseId);
+    }
     return updated;
   }
 
@@ -3378,13 +3452,21 @@ class FirebaseBackend implements DopiBackend {
       updatedAt: now,
     }) as TimeLog;
 
-    await setDoc(doc(db, 'stores', storeId, 'time_logs', id), clean);
+    try {
+      await setDoc(doc(db, 'stores', storeId, 'time_logs', id), clean);
+    } catch (err) {
+      throw mapFirebaseWritePermissionError(err, 'time_log', firebaseConfig.firestoreDatabaseId);
+    }
     return clean;
   }
 
   async deleteTimeLog(storeId: string, timeLogId: string): Promise<void> {
     const { db } = this.ensureInit();
-    await deleteDoc(doc(db, 'stores', storeId, 'time_logs', timeLogId));
+    try {
+      await deleteDoc(doc(db, 'stores', storeId, 'time_logs', timeLogId));
+    } catch (err) {
+      throw mapFirebaseWritePermissionError(err, 'time_log', firebaseConfig.firestoreDatabaseId);
+    }
   }
 
   // =====================================================================
@@ -3397,30 +3479,34 @@ class FirebaseBackend implements DopiBackend {
     items: FixedCostItem[]
   ): Promise<void> {
     const { db } = this.ensureInit();
-    const existingSnap = await getDocs(
-      query(collection(db, 'stores', storeId, 'fixed_costs'), where('monthKey', '==', monthKey))
-    );
-    const batch = writeBatch(db);
-    const incomingIds = new Set(items.map((i) => i.id).filter(Boolean));
-    existingSnap.docs.forEach((d) => {
-      if (!incomingIds.has(d.id)) {
-        batch.delete(d.ref);
-      }
-    });
-    const now = Date.now();
-    items.forEach((c) => {
-      const id = c.id || generateId('opex');
-      const record = stripUndefined({
-        ...c,
-        id,
-        storeId,
-        monthKey,
-        amount: Math.max(0, Math.round(Number(c.amount) || 0)),
-        updatedAt: now,
-      }) as FixedCostItem;
-      batch.set(doc(db, 'stores', storeId, 'fixed_costs', id), record);
-    });
-    await batch.commit();
+    try {
+      const existingSnap = await getDocs(
+        query(collection(db, 'stores', storeId, 'fixed_costs'), where('monthKey', '==', monthKey))
+      );
+      const batch = writeBatch(db);
+      const incomingIds = new Set(items.map((i) => i.id).filter(Boolean));
+      existingSnap.docs.forEach((d) => {
+        if (!incomingIds.has(d.id)) {
+          batch.delete(d.ref);
+        }
+      });
+      const now = Date.now();
+      items.forEach((c) => {
+        const id = c.id || generateId('opex');
+        const record = stripUndefined({
+          ...c,
+          id,
+          storeId,
+          monthKey,
+          amount: Math.max(0, Math.round(Number(c.amount) || 0)),
+          updatedAt: now,
+        }) as FixedCostItem;
+        batch.set(doc(db, 'stores', storeId, 'fixed_costs', id), record);
+      });
+      await batch.commit();
+    } catch (err) {
+      throw mapFirebaseWritePermissionError(err, 'fixed_cost', firebaseConfig.firestoreDatabaseId);
+    }
   }
 
   // =====================================================================
