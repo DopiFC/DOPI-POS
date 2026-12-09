@@ -1,24 +1,25 @@
 import type {
+  DeliverySettings,
   FixedCostCategory,
   FixedCostItem,
   Ingredient,
+  PublicVoucherSnapshot,
   StaffMember,
   TimeLog,
   WageType,
 } from '../types/pos';
-import { formatVnd } from './posMath';
+import {
+  evaluatePromotionDiscount,
+  formatVnd,
+  normalizePhone,
+  resolveDeliverySettings,
+} from './posMath';
 
 // =====================================================================
-// 1. MÃ QR ĐỂ BÀN & HASH ROUTING (#guest?store=...&table=...)
+// 1. MÃ QR ĐỂ BÀN, ĐẶT HÀNG TỪ XA & HASH ROUTING
 // =====================================================================
 
-export function buildTableQrUrl(
-  storeIdentifier: string,
-  tableId: string,
-  baseHref?: string
-): string {
-  const safeStore = encodeURIComponent(storeIdentifier.trim());
-  const safeTable = encodeURIComponent(tableId.trim());
+function resolveBaseOriginAndQuery(baseHref?: string): { originAndPath: string; localQuery: string } {
   let originAndPath = '';
   let localQuery = '';
   if (baseHref) {
@@ -31,7 +32,88 @@ export function buildTableQrUrl(
       localQuery = '?preview=local';
     }
   }
+  return { originAndPath, localQuery };
+}
+
+export function buildTableQrUrl(
+  storeIdentifier: string,
+  tableId: string,
+  baseHref?: string
+): string {
+  const safeStore = encodeURIComponent(storeIdentifier.trim());
+  const safeTable = encodeURIComponent(tableId.trim());
+  const { originAndPath, localQuery } = resolveBaseOriginAndQuery(baseHref);
   return `${originAndPath}${localQuery}#guest?store=${safeStore}&table=${safeTable}`;
+}
+
+export function buildTableOrderUrl(
+  storeIdentifier: string,
+  tableId: string,
+  baseHref?: string
+): string {
+  const safeStore = encodeURIComponent(storeIdentifier.trim());
+  const safeTable = encodeURIComponent(tableId.trim());
+  const { originAndPath, localQuery } = resolveBaseOriginAndQuery(baseHref);
+  return `${originAndPath}${localQuery}#order?store=${safeStore}&mode=table&table=${safeTable}`;
+}
+
+export function buildDeliveryOrderUrl(
+  storeIdentifier: string,
+  baseHref?: string
+): string {
+  const safeStore = encodeURIComponent(storeIdentifier.trim());
+  const { originAndPath, localQuery } = resolveBaseOriginAndQuery(baseHref);
+  return `${originAndPath}${localQuery}#order?store=${safeStore}&mode=delivery`;
+}
+
+export function buildOrderTrackUrl(
+  storeIdentifier: string,
+  orderId: string,
+  baseHref?: string
+): string {
+  const safeStore = encodeURIComponent(storeIdentifier.trim());
+  const safeOrder = encodeURIComponent(orderId.trim());
+  const { originAndPath, localQuery } = resolveBaseOriginAndQuery(baseHref);
+  return `${originAndPath}${localQuery}#track?store=${safeStore}&order=${safeOrder}`;
+}
+
+export type PublicHashRoute =
+  | { kind: 'order'; store: string; mode: 'table' | 'delivery'; table?: string }
+  | { kind: 'track'; store: string; order: string };
+
+export function parsePublicHashRoute(hashOrUrl: string): PublicHashRoute | null {
+  const raw = String(hashOrUrl || '').trim();
+  const hashIdx = raw.indexOf('#');
+  const hashPart = hashIdx >= 0 ? raw.slice(hashIdx) : raw;
+  const clean = hashPart.startsWith('#') ? hashPart.slice(1) : hashPart;
+  const [route, query = ''] = clean.split('?');
+  const params = new URLSearchParams(query);
+  const store = (params.get('store') || '').trim();
+
+  if (route === 'guest') {
+    const table = (params.get('table') || '').trim();
+    if (!store || !table) return null;
+    return { kind: 'order', store, mode: 'table', table };
+  }
+
+  if (route === 'order') {
+    if (!store) return null;
+    const rawMode = (params.get('mode') || '').trim().toLowerCase();
+    const table = (params.get('table') || '').trim();
+    if (rawMode === 'table') {
+      if (!table) return null;
+      return { kind: 'order', store, mode: 'table', table };
+    }
+    return { kind: 'order', store, mode: 'delivery' };
+  }
+
+  if (route === 'track') {
+    const order = (params.get('order') || '').trim();
+    if (!store || !order) return null;
+    return { kind: 'track', store, order };
+  }
+
+  return null;
 }
 
 export function parseGuestQrHash(hashOrUrl: string): { store: string; table: string } | null {
@@ -46,6 +128,148 @@ export function parseGuestQrHash(hashOrUrl: string): { store: string; table: str
   const table = (params.get('table') || '').trim();
   if (!store || !table) return null;
   return { store, table };
+}
+
+export function isValidVietnamPhone(rawPhone: string): boolean {
+  const clean = normalizePhone(rawPhone || '');
+  return /^0[35789]\d{8}$/.test(clean);
+}
+
+export function generatePublicOrderId(nowTs: number = Date.now()): string {
+  const d = new Date(nowTs);
+  const yy = String(d.getFullYear()).slice(-2);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let suffix = '';
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const buf = new Uint8Array(6);
+    crypto.getRandomValues(buf);
+    for (let i = 0; i < 6; i++) {
+      suffix += chars[buf[i] % chars.length];
+    }
+  } else {
+    for (let i = 0; i < 6; i++) {
+      suffix += chars[Math.floor(Math.random() * chars.length)];
+    }
+  }
+  return `DP-${yy}${mm}${dd}-${suffix}`;
+}
+
+export interface DeliveryPricingResult {
+  subtotal: number;
+  baseShippingFee: number;
+  isFreeshipByThreshold: boolean;
+  isFreeshipByVoucher: boolean;
+  shippingFee: number;
+  discountAmount: number;
+  totalAmount: number;
+  amountToFreeship: number;
+  freeshipProgressPercent: number;
+  meetsMinOrder: boolean;
+  minOrderShortfall: number;
+  voucherReason?: string;
+}
+
+export function computeDeliveryPricing(input: {
+  subtotal: number;
+  fulfillment: 'delivery' | 'pickup' | 'table';
+  settings?: Partial<DeliverySettings>;
+  voucher?: PublicVoucherSnapshot | null;
+  nowTs?: number;
+}): DeliveryPricingResult {
+  const subtotal = Math.max(0, Math.round(input.subtotal || 0));
+  const settings = resolveDeliverySettings(input.settings);
+  const nowTs = input.nowTs ?? Date.now();
+
+  if (input.fulfillment !== 'delivery') {
+    let discountAmount = 0;
+    let voucherReason: string | undefined;
+    if (input.voucher) {
+      const ev = evaluatePromotionDiscount({ ...input.voucher, active: true }, subtotal, nowTs, 0);
+      if (ev.eligible) {
+        discountAmount = ev.discountAmount;
+      } else {
+        voucherReason = ev.reason;
+      }
+    }
+    return {
+      subtotal,
+      baseShippingFee: 0,
+      isFreeshipByThreshold: false,
+      isFreeshipByVoucher: false,
+      shippingFee: 0,
+      discountAmount,
+      totalAmount: Math.max(0, subtotal - discountAmount),
+      amountToFreeship: 0,
+      freeshipProgressPercent: 100,
+      meetsMinOrder: subtotal > 0,
+      minOrderShortfall: 0,
+      voucherReason,
+    };
+  }
+
+  const threshold = settings.freeshipThreshold;
+  const isFreeshipByThreshold = threshold > 0 && subtotal >= threshold;
+  const baseShippingFee = isFreeshipByThreshold ? 0 : settings.defaultShippingFee;
+
+  let discountAmount = 0;
+  let shippingDiscount = 0;
+  let isFreeshipByVoucher = false;
+  let voucherReason: string | undefined;
+
+  if (input.voucher) {
+    const ev = evaluatePromotionDiscount(
+      { ...input.voucher, active: true },
+      subtotal,
+      nowTs,
+      baseShippingFee
+    );
+    if (ev.eligible) {
+      discountAmount = ev.discountAmount;
+      shippingDiscount = ev.shippingDiscount;
+      isFreeshipByVoucher = input.voucher.discountType === 'freeship';
+    } else {
+      voucherReason = ev.reason;
+    }
+  }
+
+  const shippingFee = Math.max(0, baseShippingFee - shippingDiscount);
+  const totalAmount = Math.max(0, subtotal - discountAmount) + shippingFee;
+  const amountToFreeship = threshold > 0 ? Math.max(0, threshold - subtotal) : 0;
+  const freeshipProgressPercent =
+    threshold > 0 ? Math.min(100, Math.round((subtotal / threshold) * 100)) : 100;
+  const minOrderShortfall = Math.max(0, settings.minOrderAmount - subtotal);
+  const meetsMinOrder = settings.minOrderAmount <= 0 || subtotal >= settings.minOrderAmount;
+
+  return {
+    subtotal,
+    baseShippingFee,
+    isFreeshipByThreshold,
+    isFreeshipByVoucher,
+    shippingFee,
+    discountAmount,
+    totalAmount,
+    amountToFreeship,
+    freeshipProgressPercent,
+    meetsMinOrder,
+    minOrderShortfall,
+    voucherReason,
+  };
+}
+
+export function computeChecklistProgress(
+  items: Array<{ checked?: boolean; prepared?: boolean; status?: string; kdsStatus?: string }>
+): { doneCount: number; totalCount: number; percent: number } {
+  const active = items.filter((it) => it.status !== 'cancelled' && it.kdsStatus !== 'cancelled');
+  const totalCount = active.length;
+  if (totalCount === 0) return { doneCount: 0, totalCount: 0, percent: 0 };
+  const doneCount = active.filter((it) => Boolean(it.checked ?? it.prepared)).length;
+  return {
+    doneCount,
+    totalCount,
+    percent: Math.round((doneCount / totalCount) * 100),
+  };
 }
 
 // =====================================================================

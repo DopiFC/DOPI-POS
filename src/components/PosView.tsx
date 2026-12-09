@@ -7,10 +7,12 @@ import {
   BellRing,
   BookOpen,
   Check,
+  CheckSquare,
   Clock,
   Coffee,
   CreditCard,
   GitMerge,
+  Link2,
   Minus,
   Pencil,
   Plus,
@@ -20,6 +22,7 @@ import {
   Search,
   ShoppingBag,
   Split,
+  Square,
   Star,
   Tag,
   Trash2,
@@ -72,6 +75,8 @@ import {
   summarizeTableLiveItems,
   type LiveTablePreviewItem,
 } from '../utils/posMath';
+import { computeChecklistProgress } from '../utils/posFeatureMath';
+import { RemoteOrderConfigModal } from './RemoteOrderConfigModal';
 import { SplitBillModal } from './SplitBillModal';
 import { TableQrModal } from './TableQrModal';
 import { ThermalReceiptModal } from './ThermalReceipt';
@@ -163,6 +168,7 @@ export function PosView({
   const [qrImgError, setQrImgError] = useState(false);
   const [busy, setBusy] = useState(false);
   const [qrModalTable, setQrModalTable] = useState<DiningTable | null>(null);
+  const [remoteConfigOpen, setRemoteConfigOpen] = useState(false);
   const [splitBillOpen, setSplitBillOpen] = useState(false);
   const [qrBusyId, setQrBusyId] = useState<string | null>(null);
 
@@ -174,17 +180,46 @@ export function PosView({
   const isOwner = session.role === 'owner' || session.role === 'super_admin';
   const canCheckout = isOwner || session.role === 'cashier';
 
-  const pendingQrOrders = useMemo(
-    () =>
-      (snapshot.qrOrders || [])
-        .filter((q) => q.status === 'pending')
-        .slice()
-        .sort((a, b) => a.createdAt - b.createdAt),
-    [snapshot.qrOrders]
-  );
+  type UnifiedQrQueueOrder = QrOrder & { _source: 'qr' | 'public_table' };
+
+  const pendingQrOrders = useMemo<UnifiedQrQueueOrder[]>(() => {
+    const legacy = (snapshot.qrOrders || [])
+      .filter((q) => q.status === 'pending')
+      .map((q) => ({ ...q, _source: 'qr' as const }));
+    const fromPublic = (snapshot.remoteOrders || [])
+      .filter((o) => o.fulfillment === 'table' && o.status === 'pending' && o.tableId)
+      .map((o) => ({
+        id: o.id,
+        storeId: o.storeId,
+        tableId: o.tableId!,
+        tableName: o.tableName || 'Bàn khách',
+        guestNote: o.orderNote,
+        items: (o.items || []).map((line) => ({
+          menuItemId: line.menuItemId,
+          menuItemName: line.menuItemName,
+          category: line.category,
+          unit: line.unit,
+          basePrice: line.basePrice,
+          quantity: line.quantity,
+          size: line.size,
+          sugar: line.sugar,
+          ice: line.ice,
+          toppings: line.toppings || [],
+          note: line.note || '',
+          isDrink: line.isDrink,
+          unitPrice: line.unitPrice,
+          lineTotal: line.lineTotal,
+        })),
+        estimatedTotal: o.totalAmount,
+        status: 'pending' as const,
+        createdAt: o.createdAt,
+        _source: 'public_table' as const,
+      }));
+    return [...legacy, ...fromPublic].sort((a, b) => a.createdAt - b.createdAt);
+  }, [snapshot.qrOrders, snapshot.remoteOrders]);
 
   const pendingQrByTable = useMemo(() => {
-    const map = new Map<string, QrOrder[]>();
+    const map = new Map<string, UnifiedQrQueueOrder[]>();
     for (const q of pendingQrOrders) {
       const list = map.get(q.tableId) || [];
       list.push(q);
@@ -547,11 +582,14 @@ export function PosView({
     }
   }
 
-  async function handleApproveQrOrder(qr: QrOrder) {
+  async function handleApproveQrOrder(qr: UnifiedQrQueueOrder) {
     if (qrBusyId) return;
     setQrBusyId(qr.id);
     try {
-      const res = await dopiBackend.approveQrOrder(snapshot.store.id, qr.id, session);
+      const res =
+        qr._source === 'public_table'
+          ? await dopiBackend.approvePublicTableOrder(snapshot.store.id, qr.id, session)
+          : await dopiBackend.approveQrOrder(snapshot.store.id, qr.id, session);
       onNotify(
         'success',
         `Đã duyệt ${res.itemCount} món QR vào ${res.tableName}`,
@@ -568,11 +606,17 @@ export function PosView({
     }
   }
 
-  async function handleRejectQrOrder(qr: QrOrder) {
+  async function handleRejectQrOrder(qr: UnifiedQrQueueOrder) {
     if (qrBusyId) return;
     setQrBusyId(qr.id);
     try {
-      await dopiBackend.rejectQrOrder(snapshot.store.id, qr.id, session);
+      if (qr._source === 'public_table') {
+        await dopiBackend.transitionPublicOrderStatus(snapshot.store.id, qr.id, 'cancelled', session, {
+          cancelReason: 'Quầy từ chối yêu cầu tại bàn',
+        });
+      } else {
+        await dopiBackend.rejectQrOrder(snapshot.store.id, qr.id, session);
+      }
       onNotify('info', `Đã hủy yêu cầu QR tại ${qr.tableName}`);
     } catch (err) {
       onNotify(
@@ -582,6 +626,14 @@ export function PosView({
       );
     } finally {
       setQrBusyId(null);
+    }
+  }
+
+  async function handleToggleTableItemPrepared(item: OrderItem) {
+    try {
+      await dopiBackend.toggleOrderItemPrepared(snapshot.store.id, item.id, !item.prepared);
+    } catch (err) {
+      onNotify('error', 'Không thể cập nhật trạng thái món', err instanceof Error ? err.message : undefined);
     }
   }
 
@@ -737,8 +789,12 @@ export function PosView({
       onNotify('warning', `Chưa áp dụng được ${promo.code}`, evalRes.reason);
       return;
     }
+    if (promo.discountType === 'freeship') {
+      onNotify('info', `Mã ${promo.code} là Voucher Freeship`, 'Mã miễn phí giao hàng áp dụng tự động trên Link Đặt Hàng Từ Xa của khách.');
+      return;
+    }
     setSelectedPromo(promo);
-    setDiscountType(promo.discountType);
+    setDiscountType(promo.discountType === 'percent' ? 'percent' : 'amount');
     setDiscountValue(String(promo.discountValue));
     onNotify('success', `Đã áp dụng mã ${promo.code}`, `${promo.name} (-${formatVnd(evalRes.discountAmount)})`);
   }
@@ -1078,7 +1134,22 @@ export function PosView({
               )}
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {isOwner && (
+                <button
+                  type="button"
+                  onClick={() => setRemoteConfigOpen(true)}
+                  className={`h-9 px-3 rounded-lg border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                    snapshot.store.deliverySettings?.onlineOpen === false
+                      ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                      : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                  }`}
+                >
+                  <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Link Đặt Từ Xa</span>
+                  <span className="sm:hidden">Link Đặt</span>
+                </button>
+              )}
               <button
                 type="button"
                 disabled={busy}
@@ -1603,6 +1674,32 @@ export function PosView({
         </div>
       </div>
 
+      {activeValidItems.length >= 2 && (() => {
+        const prog = computeChecklistProgress(activeOrderItems);
+        return (
+          <div className="px-4 sm:px-5 py-2 border-b border-slate-100 bg-slate-50/70 space-y-1 shrink-0">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-bold text-slate-700">Check-list lên món tại bàn</span>
+              <span
+                className={`font-bold tabular-nums ${
+                  prog.doneCount === prog.totalCount ? 'text-emerald-600' : 'text-blue-600'
+                }`}
+              >
+                Đã chuẩn bị {prog.doneCount}/{prog.totalCount} món
+              </span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  prog.doneCount === prog.totalCount ? 'bg-emerald-500' : 'bg-blue-600'
+                }`}
+                style={{ width: `${prog.percent}%` }}
+              />
+            </div>
+          </div>
+        );
+      })()}
+
       <div className={`divide-y divide-slate-100 overflow-y-auto ${isSheet ? 'flex-1 max-h-[52vh]' : 'max-h-[420px]'}`}>
         {activeOrderItems.length === 0 ? (
           <div className="px-6 py-10 text-center">
@@ -1615,48 +1712,86 @@ export function PosView({
         ) : (
           activeOrderItems.map((it) => {
             const cancelled = isItemCancelled(it);
+            const prepared = Boolean(it.prepared);
             return (
               <div
                 key={it.id}
                 className={`px-4 sm:px-5 py-3 flex items-start justify-between gap-3 ${
-                  cancelled ? 'bg-slate-50/70 opacity-60' : ''
+                  cancelled ? 'bg-slate-50/70 opacity-60' : prepared ? 'bg-emerald-50/35' : ''
                 }`}
               >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-mono text-xs font-bold text-[#2563EB] tabular-nums shrink-0">
-                      {it.quantity}x
-                    </span>
-                    <p
-                      className={`text-[13px] font-semibold text-slate-900 truncate ${
-                        cancelled ? 'line-through text-slate-500' : ''
-                      }`}
+                <div className="min-w-0 flex-1 flex items-start gap-2.5">
+                  {!cancelled && (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleTableItemPrepared(it)}
+                      aria-label={`Đánh dấu đã làm ${it.menuItemName}`}
+                      className="mt-0.5 text-slate-400 hover:text-emerald-600 shrink-0 cursor-pointer"
                     >
-                      {it.menuItemName}
+                      {prepared ? (
+                        <CheckSquare className="w-4.5 h-4.5 text-emerald-600" />
+                      ) : (
+                        <Square className="w-4.5 h-4.5 text-slate-300" />
+                      )}
+                    </button>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-xs font-bold text-[#2563EB] tabular-nums shrink-0">
+                        {it.quantity}x
+                      </span>
+                      <p
+                        className={`text-[13px] font-semibold truncate ${
+                          cancelled
+                            ? 'line-through text-slate-500'
+                            : prepared
+                              ? 'line-through text-slate-500'
+                              : 'text-slate-900'
+                        }`}
+                      >
+                        {it.menuItemName}
+                      </p>
+                    </div>
+
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {it.size && (
+                        <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-100 text-[10px] font-bold text-blue-800">
+                          Size {it.size}
+                        </span>
+                      )}
+                      {it.sugar && it.sugar !== 'Không áp dụng' && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[10px] font-semibold text-slate-700">
+                          Đường {it.sugar}
+                        </span>
+                      )}
+                      {it.ice && it.ice !== 'Không áp dụng' && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[10px] font-semibold text-slate-700">
+                          {it.ice}
+                        </span>
+                      )}
+                      {it.toppings.map((t) => (
+                        <span
+                          key={t.id}
+                          className="px-1.5 py-0.5 rounded bg-purple-50 border border-purple-100 text-[10px] font-bold text-purple-800"
+                        >
+                          +{t.name}
+                        </span>
+                      ))}
+                    </div>
+
+                    {it.note && (
+                      <p className="mt-1 inline-block px-1.5 py-0.5 rounded bg-amber-100 border border-amber-200 text-[10px] font-bold text-amber-900">
+                        Ghi chú: {it.note}
+                      </p>
+                    )}
+
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      {cancelled && <span className="font-semibold text-[#E11D48] mr-1">Đã hủy ·</span>}
+                      <span>{it.orderedByName}</span>
+                      <span aria-hidden="true"> · </span>
+                      <span className="font-mono tabular-nums">{formatTimeShort(it.orderedAt)}</span>
                     </p>
                   </div>
-
-                  <p className="mt-0.5 text-[11px] text-slate-500 leading-relaxed">
-                    {[
-                      it.size ? `Size ${it.size}` : '',
-                      it.sugar ? `Đường ${it.sugar}` : '',
-                      it.ice ? it.ice : '',
-                      ...it.toppings.map((t) => `+${t.name}`),
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </p>
-
-                  {it.note && (
-                    <p className="mt-1 text-[11px] font-medium text-[#2563EB]">Ghi chú: {it.note}</p>
-                  )}
-
-                  <p className="mt-1 text-[11px] text-slate-400">
-                    {cancelled && <span className="font-semibold text-[#E11D48] mr-1">Đã hủy ·</span>}
-                    <span>{it.orderedByName}</span>
-                    <span aria-hidden="true"> · </span>
-                    <span className="font-mono tabular-nums">{formatTimeShort(it.orderedAt)}</span>
-                  </p>
                 </div>
 
                 <div className="text-right shrink-0 flex flex-col items-end gap-1.5">
@@ -2456,7 +2591,7 @@ export function PosView({
                                   : 'border-slate-200 bg-slate-50 text-slate-400'
                             }`}
                           >
-                            {p.code} ({p.discountType === 'percent' ? `-${p.discountValue}%` : `-${p.discountValue / 1000}k`})
+                            {p.code} ({p.discountType === 'freeship' ? 'Freeship' : p.discountType === 'percent' ? `-${p.discountValue}%` : `-${p.discountValue / 1000}k`})
                           </button>
                         );
                       })}
@@ -3184,6 +3319,14 @@ export function PosView({
           store={snapshot.store}
           isProforma={receiptData.isProforma}
           onClose={() => setReceiptData(null)}
+        />
+      )}
+
+      {remoteConfigOpen && (
+        <RemoteOrderConfigModal
+          store={snapshot.store}
+          onClose={() => setRemoteConfigOpen(false)}
+          onNotify={(type, msg) => onNotify(type, msg)}
         />
       )}
     </div>

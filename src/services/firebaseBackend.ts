@@ -62,6 +62,10 @@ import type {
   Order,
   OrderItem,
   Promotion,
+  PublicMenuSnapshot,
+  PublicOrder,
+  PublicOrderItemLine,
+  PublicOrderStatus,
   PurchaseOrder,
   QrOrder,
   RecipeIngredient,
@@ -101,14 +105,23 @@ import {
   normalizePhone,
   normalizeStoreCode,
   resolveChannelCommissions,
+  resolveDeliverySettings,
   resolveLoyaltyConfig,
   resolveMenuItemPriceForChannel,
   resolveStoreToppings,
 } from '../utils/posMath';
 import {
+  computeDeliveryPricing,
   computeShiftDurationMinutes,
   computeShiftEstimatedPay,
+  generatePublicOrderId,
+  isValidVietnamPhone,
 } from '../utils/posFeatureMath';
+import {
+  buildPublicMenuSnapshotFromStore,
+  getCachedPublicMenuSnapshot,
+  setCachedPublicMenuSnapshot,
+} from '../utils/publicMenuCache';
 import {
   isPermissionError,
   mapFirebaseWritePermissionError,
@@ -126,6 +139,7 @@ import type {
   DopiBackend,
   SplitAndCheckoutOrderPayload,
   SubmitGuestQrOrderPayload,
+  SubmitPublicOrderPayload,
 } from './backendTypes';
 
 const STAFF_SESSION_KEY = 'dopi_pos_firebase_staff_session_v2';
@@ -164,6 +178,20 @@ function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
   return Object.fromEntries(
     Object.entries(obj).filter(([, v]) => v !== undefined)
   ) as T;
+}
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .filter(([, v]) => v !== undefined)
+        .map(([k, v]) => [k, stripUndefinedDeep(v)])
+    ) as T;
+  }
+  return value;
 }
 
 const PENDING_STORE_NAME_PREFIX = 'dopi_pos_pending_store_name_';
@@ -819,12 +847,14 @@ class FirebaseBackend implements DopiBackend {
     let shifts: CashShift[] = [];
     let auditLogs: AuditLog[] = [];
     let qrOrders: QrOrder[] = [];
+    let remoteOrders: PublicOrder[] = [];
     let timeLogs: TimeLog[] = [];
     let fixedCosts: FixedCostItem[] = [];
     const missingRules = new Set<OptionalRuleCollection>();
 
     let disposed = false;
     let hasEmittedInitial = false;
+    let didCheckPublicMenuBackfill = false;
     let emitTimer: ReturnType<typeof setTimeout> | null = null;
     const ready = {
       store: false,
@@ -844,6 +874,7 @@ class FirebaseBackend implements DopiBackend {
           channelCommissions: resolveChannelCommissions(store.channelCommissions),
           loyaltyConfig: resolveLoyaltyConfig(store.loyaltyConfig),
           toppings: resolveStoreToppings(store.toppings),
+          deliverySettings: resolveDeliverySettings(store.deliverySettings),
         },
         tables: [...tables].sort((a, b) => a.name.localeCompare(b.name, 'vi')),
         menuItems: menuItems.map((m) => ({ ...m, isPinned: Boolean(m.isPinned) })),
@@ -860,10 +891,23 @@ class FirebaseBackend implements DopiBackend {
         shifts: [...shifts].sort((a, b) => b.openedAt - a.openedAt),
         auditLogs: [...auditLogs].sort((a, b) => b.createdAt - a.createdAt),
         qrOrders: [...qrOrders].sort((a, b) => a.createdAt - b.createdAt),
+        remoteOrders: [...remoteOrders].sort((a, b) => b.createdAt - a.createdAt),
         timeLogs: [...timeLogs].sort((a, b) => b.checkIn - a.checkIn),
         fixedCosts: [...fixedCosts],
         missingRulesCollections: Array.from(missingRules),
       });
+
+      if (isOwnerLike && !didCheckPublicMenuBackfill) {
+        didCheckPublicMenuBackfill = true;
+        void getDoc(doc(db, 'public_menus', storeId))
+          .then((snap) => {
+            if (!snap.exists() && !disposed) {
+              return this.syncPublicMenuSnapshot(storeId).catch(() => undefined);
+            }
+            return undefined;
+          })
+          .catch(() => undefined);
+      }
     };
 
     // Hydration barrier + 60ms coalesced batching so burst writes from multiple staff devices stay smooth
@@ -965,6 +1009,7 @@ class FirebaseBackend implements DopiBackend {
             const raw = d.data() as OrderItem;
             return {
               ...raw,
+              prepared: Boolean(raw.prepared),
               status: isItemCancelled(raw) ? 'cancelled' : 'active',
             };
           });
@@ -982,6 +1027,17 @@ class FirebaseBackend implements DopiBackend {
         },
         handleOptionalErr('qr_orders', `stores/${storeId}/qr_orders`, () => {
           qrOrders = [];
+        })
+      ),
+      onSnapshot(
+        query(collection(db, 'stores', storeId, 'remote_orders'), where('active', '==', true), limit(50)),
+        (s) => {
+          missingRules.delete('remote_orders');
+          remoteOrders = s.docs.map((d) => d.data() as PublicOrder);
+          emit();
+        },
+        handleOptionalErr('remote_orders', `stores/${storeId}/remote_orders`, () => {
+          remoteOrders = [];
         })
       ),
     ];
@@ -1143,6 +1199,7 @@ class FirebaseBackend implements DopiBackend {
         | 'channelCommissions'
         | 'loyaltyConfig'
         | 'toppings'
+        | 'deliverySettings'
       >
     >
   ): Promise<void> {
@@ -1156,6 +1213,8 @@ class FirebaseBackend implements DopiBackend {
           normalizedPatch[k] = resolveStoreToppings(v as StoreProfile['toppings']);
         } else if (k === 'loyaltyConfig' && v && typeof v === 'object') {
           normalizedPatch[k] = resolveLoyaltyConfig(v as StoreProfile['loyaltyConfig']);
+        } else if (k === 'deliverySettings' && v && typeof v === 'object') {
+          normalizedPatch[k] = resolveDeliverySettings(v as StoreProfile['deliverySettings']);
         } else {
           normalizedPatch[k] = v;
         }
@@ -1168,6 +1227,7 @@ class FirebaseBackend implements DopiBackend {
           await updateDoc(doc(db, 'store_codes', store.storeCode), { storeName: patch.name }).catch(() => {});
         }
       }
+      await this.syncPublicMenuSnapshot(storeId).catch(() => {});
     } catch (err) {
       this.handleFirestoreError(err, OperationType.UPDATE, `stores/${storeId}`);
     }
@@ -1190,6 +1250,7 @@ class FirebaseBackend implements DopiBackend {
         } satisfies DiningTable,
         { merge: true }
       );
+      await this.syncPublicMenuSnapshot(storeId).catch(() => {});
     } catch (err) {
       this.handleFirestoreError(err, OperationType.WRITE, `stores/${storeId}/tables/${id}`);
     }
@@ -1205,6 +1266,7 @@ class FirebaseBackend implements DopiBackend {
     }
     try {
       await deleteDoc(ref);
+      await this.syncPublicMenuSnapshot(storeId).catch(() => {});
     } catch (err) {
       this.handleFirestoreError(err, OperationType.DELETE, `stores/${storeId}/tables/${tableId}`);
     }
@@ -1343,6 +1405,14 @@ class FirebaseBackend implements DopiBackend {
           totalAmount: Math.max(0, nextSub - order.discountAmount) + order.vatAmount,
         });
       }
+    });
+  }
+
+  async toggleOrderItemPrepared(storeId: string, orderItemId: string, prepared: boolean): Promise<void> {
+    const { db } = this.ensureInit();
+    await updateDoc(doc(db, 'stores', storeId, 'order_items', orderItemId), {
+      prepared: Boolean(prepared),
+      updatedAt: Date.now(),
     });
   }
 
@@ -1760,6 +1830,35 @@ class FirebaseBackend implements DopiBackend {
     }
 
     await batch.commit();
+
+    if (cleanOrder.publicOrderIds && cleanOrder.publicOrderIds.length > 0) {
+      const authMeta = !isOwnerSignedIn && payload.actor.staffCredentialHash
+        ? { staffCredentialHash: payload.actor.staffCredentialHash, staffId: payload.actor.uid }
+        : {};
+      void Promise.allSettled(
+        cleanOrder.publicOrderIds.map((pubId) =>
+          Promise.allSettled([
+            updateDoc(doc(db, 'public_orders', pubId), {
+              status: 'completed',
+              completedAt: now,
+              updatedAt: now,
+              active: false,
+              activeForStoreId: null,
+              ...authMeta,
+            }),
+            updateDoc(doc(db, 'stores', storeId, 'remote_orders', pubId), {
+              status: 'completed',
+              completedAt: now,
+              updatedAt: now,
+              active: false,
+              activeForStoreId: null,
+              ...authMeta,
+            }),
+          ])
+        )
+      );
+    }
+
     return cleanOrder;
   }
 
@@ -2100,16 +2199,19 @@ class FirebaseBackend implements DopiBackend {
       Object.entries({ ...item, id }).filter(([, v]) => v !== undefined)
     );
     await setDoc(doc(db, 'stores', storeId, 'menu_items', id), clean);
+    void this.syncPublicMenuSnapshot(storeId).catch(() => undefined);
   }
 
   async toggleMenuAvailability(storeId: string, itemId: string, available: boolean): Promise<void> {
     const { db } = this.ensureInit();
     await updateDoc(doc(db, 'stores', storeId, 'menu_items', itemId), { available });
+    void this.syncPublicMenuSnapshot(storeId).catch(() => undefined);
   }
 
   async deleteMenuItem(storeId: string, itemId: string): Promise<void> {
     const { db } = this.ensureInit();
     await deleteDoc(doc(db, 'stores', storeId, 'menu_items', itemId));
+    void this.syncPublicMenuSnapshot(storeId).catch(() => undefined);
   }
 
   async updateMenuRecipe(storeId: string, itemId: string, recipe: RecipeIngredient[]): Promise<void> {
@@ -2130,11 +2232,13 @@ class FirebaseBackend implements DopiBackend {
       Object.entries(normalized).filter(([, v]) => v !== undefined)
     );
     await setDoc(doc(db, 'stores', storeId, 'promotions', id), clean);
+    void this.syncPublicMenuSnapshot(storeId).catch(() => undefined);
   }
 
   async deletePromotion(storeId: string, promoId: string): Promise<void> {
     const { db } = this.ensureInit();
     await deleteDoc(doc(db, 'stores', storeId, 'promotions', promoId));
+    void this.syncPublicMenuSnapshot(storeId).catch(() => undefined);
   }
 
   async saveCustomer(storeId: string, customer: CustomerProfile): Promise<void> {
@@ -3735,6 +3839,966 @@ class FirebaseBackend implements DopiBackend {
       }
     }
     await updateDoc(doc(db, 'stores', storeId, 'menu_items', itemId), { isPinned });
+    void this.syncPublicMenuSnapshot(storeId).catch(() => undefined);
+  }
+
+  // =====================================================================
+  // REMOTE ORDERING, MENU SNAPSHOT CACHE & REAL-TIME TRACKING
+  // =====================================================================
+
+  private async resolveStoreIdFromIdentifier(storeIdentifier: string): Promise<string> {
+    const { db } = this.ensureInit();
+    const rawIdent = storeIdentifier.trim();
+    if (!rawIdent) {
+      throw new Error('Liên kết cửa hàng không hợp lệ.');
+    }
+
+    let resolvedStoreId = rawIdent;
+    const maybeCode = normalizeStoreCode(rawIdent);
+    if (maybeCode && !rawIdent.startsWith('store_')) {
+      const codeSnap = await getDoc(doc(db, 'store_codes', maybeCode)).catch(() => null);
+      if (codeSnap?.exists()) {
+        resolvedStoreId = (codeSnap.data() as { storeId: string }).storeId;
+      }
+    }
+
+    return resolvedStoreId;
+  }
+
+  async syncPublicMenuSnapshot(storeId: string): Promise<PublicMenuSnapshot> {
+    const { db } = this.ensureInit();
+    const [storeSnap, tablesSnap, menuSnap, promosSnap] = await Promise.all([
+      getDoc(doc(db, 'stores', storeId)),
+      getDocs(collection(db, 'stores', storeId, 'tables')).catch(() => null),
+      getDocs(collection(db, 'stores', storeId, 'menu_items')).catch(() => null),
+      getDocs(collection(db, 'stores', storeId, 'promotions')).catch(() => null),
+    ]);
+
+    if (!storeSnap.exists()) {
+      throw new Error('Không tìm thấy thông tin cửa hàng để đồng bộ menu công khai.');
+    }
+
+    const store = storeSnap.data() as StoreProfile;
+    const tables = tablesSnap ? tablesSnap.docs.map((d) => d.data() as DiningTable) : [];
+    const menuItems = menuSnap ? menuSnap.docs.map((d) => d.data() as MenuItem) : [];
+    const promotions = promosSnap ? promosSnap.docs.map((d) => d.data() as Promotion) : [];
+
+    const snapshot = stripUndefinedDeep(
+      buildPublicMenuSnapshotFromStore({ store, tables, menuItems, promotions })
+    );
+
+    try {
+      await setDoc(doc(db, 'public_menus', storeId), snapshot);
+    } catch (err) {
+      throw mapFirebaseWritePermissionError(err, 'public_menu', firebaseConfig.firestoreDatabaseId);
+    }
+
+    setCachedPublicMenuSnapshot(snapshot);
+    return snapshot;
+  }
+
+  async loadPublicMenuSnapshot(
+    storeIdentifier: string,
+    options?: { forceRefresh?: boolean }
+  ): Promise<PublicMenuSnapshot> {
+    const { db } = this.ensureInit();
+    const rawIdent = storeIdentifier.trim();
+    if (!rawIdent) {
+      throw new Error('Liên kết đặt hàng không hợp lệ.');
+    }
+
+    if (!options?.forceRefresh) {
+      const cached = getCachedPublicMenuSnapshot(rawIdent);
+      if (cached) return cached;
+    }
+
+    const resolvedStoreId = await this.resolveStoreIdFromIdentifier(rawIdent);
+    if (!options?.forceRefresh && resolvedStoreId !== rawIdent) {
+      const cachedByCanonical = getCachedPublicMenuSnapshot(resolvedStoreId);
+      if (cachedByCanonical) {
+        setCachedPublicMenuSnapshot(cachedByCanonical, rawIdent);
+        return cachedByCanonical;
+      }
+    }
+
+    // Layer 1: Single-document read on public_menus/{storeId} (no collection onSnapshot for guests)
+    const pubSnap = await getDoc(doc(db, 'public_menus', resolvedStoreId)).catch(() => null);
+    if (pubSnap?.exists()) {
+      const data = pubSnap.data() as PublicMenuSnapshot;
+      const normalized: PublicMenuSnapshot = {
+        ...data,
+        deliverySettings: resolveDeliverySettings(data.deliverySettings),
+        toppings: data.toppings || [],
+        menuItems: (data.menuItems || []).map((m) => ({ ...m, isPinned: Boolean(m.isPinned) })),
+        vouchers: data.vouchers || [],
+        tables: data.tables || [],
+      };
+      setCachedPublicMenuSnapshot(normalized, rawIdent);
+      return normalized;
+    }
+
+    // Backward-compatibility fallback if owner hasn't signed in to backfill public_menus/{storeId} yet
+    let storeSnap = await getDoc(doc(db, 'stores', resolvedStoreId)).catch(() => null);
+    let finalStoreId = resolvedStoreId;
+    const maybeCode = normalizeStoreCode(rawIdent);
+    if ((!storeSnap || !storeSnap.exists()) && maybeCode) {
+      const codeSnap = await getDoc(doc(db, 'store_codes', maybeCode)).catch(() => null);
+      if (codeSnap?.exists()) {
+        finalStoreId = (codeSnap.data() as { storeId: string }).storeId;
+        storeSnap = await getDoc(doc(db, 'stores', finalStoreId)).catch(() => null);
+      }
+    }
+
+    if (!storeSnap || !storeSnap.exists()) {
+      throw new Error('Không tìm thấy thông tin cửa hàng từ liên kết này.');
+    }
+
+    const storeData = storeSnap.data() as StoreProfile;
+    let tablesSnap;
+    let menuSnap;
+    let promosSnap;
+    try {
+      [tablesSnap, menuSnap, promosSnap] = await Promise.all([
+        getDocs(collection(db, 'stores', finalStoreId, 'tables')),
+        getDocs(collection(db, 'stores', finalStoreId, 'menu_items')),
+        getDocs(collection(db, 'stores', finalStoreId, 'promotions')).catch(() => null),
+      ]);
+    } catch (err) {
+      throw mapFirebaseWritePermissionError(err, 'guest_menu', firebaseConfig.firestoreDatabaseId);
+    }
+
+    const tables = tablesSnap.docs.map((d) => d.data() as DiningTable);
+    const menuItems = menuSnap.docs.map((d) => d.data() as MenuItem);
+    const promotions = promosSnap ? promosSnap.docs.map((d) => d.data() as Promotion) : [];
+
+    const fallbackSnapshot = buildPublicMenuSnapshotFromStore({
+      store: storeData,
+      tables,
+      menuItems,
+      promotions,
+    });
+    setCachedPublicMenuSnapshot(fallbackSnapshot, rawIdent);
+    return fallbackSnapshot;
+  }
+
+  async submitPublicOrder(payload: SubmitPublicOrderPayload): Promise<PublicOrder> {
+    const { db } = this.ensureInit();
+    if (!payload.items || payload.items.length === 0) {
+      throw new Error('Vui lòng chọn ít nhất 1 món trước khi gửi.');
+    }
+
+    const orderId = (payload.orderId || '').trim() || generatePublicOrderId();
+    const existingOrderSnap = await getDoc(doc(db, 'public_orders', orderId)).catch(() => null);
+    if (existingOrderSnap?.exists()) {
+      return existingOrderSnap.data() as PublicOrder;
+    }
+
+    const snapshot = await this.loadPublicMenuSnapshot(payload.storeId);
+    const canonicalStoreId = snapshot.storeId;
+    let ownerUid = snapshot.ownerUid;
+    if (!ownerUid) {
+      const stSnap = await getDoc(doc(db, 'stores', canonicalStoreId)).catch(() => null);
+      ownerUid = (stSnap?.data() as StoreProfile | undefined)?.ownerUid;
+    }
+
+    const delSettings = resolveDeliverySettings(snapshot.deliverySettings);
+    if (payload.fulfillment !== 'table' && !delSettings.onlineOpen) {
+      throw new Error(delSettings.pausedMessage || 'Quán đang tạm ngưng nhận đơn trực tuyến.');
+    }
+
+    let table: { id: string; name: string } | undefined;
+    if (payload.fulfillment === 'table') {
+      table = (snapshot.tables || []).find((t) => t.id === payload.tableId);
+      if (!table) {
+        const directTableSnap = payload.tableId
+          ? await getDoc(doc(db, 'stores', canonicalStoreId, 'tables', payload.tableId)).catch(() => null)
+          : null;
+        if (directTableSnap?.exists()) {
+          const td = directTableSnap.data() as DiningTable;
+          table = { id: directTableSnap.id, name: td.name };
+        }
+      }
+      if (!table) throw new Error('Bàn này không còn tồn tại hoặc đã được thay đổi.');
+    } else {
+      if (!payload.customerName.trim()) {
+        throw new Error('Vui lòng nhập họ tên người nhận.');
+      }
+      if (!isValidVietnamPhone(payload.customerPhone)) {
+        throw new Error('Số điện thoại không hợp lệ (cần đúng 10 số, VD: 0901234567).');
+      }
+      if (payload.fulfillment === 'delivery' && !payload.customerAddress?.trim()) {
+        throw new Error('Vui lòng nhập địa chỉ giao hàng chi tiết.');
+      }
+    }
+
+    const menuMap = new Map(snapshot.menuItems.map((m) => [m.id, m]));
+    const toppingsMap = new Map((snapshot.toppings || []).map((t) => [t.id, t]));
+    const cleanItems: PublicOrderItemLine[] = payload.items.slice(0, 50).map((raw, idx) => {
+      const menuItem = menuMap.get(raw.menuItemId);
+      if (!menuItem || !menuItem.available) {
+        throw new Error(`Món "${raw.menuItemName}" hiện đã tạm hết hàng.`);
+      }
+      const cleanToppings = (raw.toppings || [])
+        .map((t) => toppingsMap.get(t.id) || t)
+        .filter((t) => t && t.name);
+      const quantity = Math.max(1, Math.min(99, Math.round(raw.quantity || 1)));
+      const unitPrice = computeItemUnitPrice(menuItem.price, raw.size, menuItem.isDrink, cleanToppings);
+      return {
+        lineId: `ln_${idx}_${generateId('it').slice(-6)}`,
+        menuItemId: menuItem.id,
+        menuItemName: menuItem.name,
+        category: menuItem.category,
+        unit: menuItem.unit || (menuItem.isDrink ? 'Ly' : 'Phần'),
+        basePrice: menuItem.price,
+        quantity,
+        size: raw.size,
+        sugar: raw.sugar,
+        ice: raw.ice,
+        toppings: cleanToppings.map((t) => ({ id: t.id, name: t.name, price: Number(t.price) || 0 })),
+        note: (raw.note || '').trim().slice(0, 140),
+        isDrink: menuItem.isDrink,
+        unitPrice,
+        lineTotal: unitPrice * quantity,
+        checked: false,
+      };
+    });
+
+    const subtotal = cleanItems.reduce((s, it) => s + it.lineTotal, 0);
+    const matchedPromo = payload.voucherCode
+      ? (snapshot.vouchers || []).find(
+          (v) => v.code.toUpperCase() === payload.voucherCode!.trim().toUpperCase()
+        )
+      : undefined;
+
+    const pricing = computeDeliveryPricing({
+      subtotal,
+      fulfillment: payload.fulfillment,
+      settings: delSettings,
+      voucher: matchedPromo || null,
+    });
+
+    if (payload.fulfillment === 'delivery' && !pricing.meetsMinOrder) {
+      throw new Error(
+        `Đơn giao tận nơi tối thiểu ${delSettings.minOrderAmount.toLocaleString('vi-VN')}đ (thiếu ${pricing.minOrderShortfall.toLocaleString('vi-VN')}đ).`
+      );
+    }
+
+    const now = Date.now();
+    const hasBank = Boolean(snapshot.bank?.bankBin && snapshot.bank?.accountNo?.trim());
+    const cleanPhone = payload.fulfillment === 'table' ? '' : normalizePhone(payload.customerPhone);
+    const record = stripUndefinedDeep<PublicOrder>({
+      id: orderId,
+      orderCode: orderId,
+      storeId: canonicalStoreId,
+      storeCode: snapshot.storeCode,
+      ownerUid: ownerUid || undefined,
+      activeForStoreId: canonicalStoreId,
+      active: true,
+      storeName: snapshot.storeName,
+      storePhone: snapshot.storePhone || undefined,
+      fulfillment: payload.fulfillment,
+      ...(table ? { tableId: table.id, tableName: table.name } : {}),
+      customerName:
+        payload.fulfillment === 'table'
+          ? `Khách ${table?.name || 'tại bàn'}`
+          : payload.customerName.trim().slice(0, 100),
+      customerPhone: cleanPhone,
+      ...(payload.fulfillment === 'delivery' && payload.customerAddress?.trim()
+        ? { customerAddress: payload.customerAddress.trim().slice(0, 260) }
+        : {}),
+      ...(payload.orderNote?.trim() ? { orderNote: payload.orderNote.trim().slice(0, 200) } : {}),
+      paymentMethod: payload.paymentMethod === 'vietqr' && hasBank ? 'vietqr' : 'cod',
+      items: cleanItems,
+      subtotal,
+      shippingFee: pricing.shippingFee,
+      ...(matchedPromo && !pricing.voucherReason
+        ? { voucherCode: matchedPromo.code, voucherName: matchedPromo.name }
+        : {}),
+      discountAmount: pricing.discountAmount,
+      totalAmount: pricing.totalAmount,
+      status: 'pending',
+      estimatedTimeText: delSettings.estimatedTimeText || '15 - 25 phút',
+      ...(hasBank ? { bank: snapshot.bank } : {}),
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'public_orders', orderId), record);
+    batch.set(doc(db, 'stores', canonicalStoreId, 'remote_orders', orderId), record);
+    try {
+      await batch.commit();
+    } catch (err) {
+      throw mapFirebaseWritePermissionError(err, 'public_order', firebaseConfig.firestoreDatabaseId);
+    }
+    return record;
+  }
+
+  subscribePublicOrder(
+    orderId: string,
+    onData: (order: PublicOrder | null) => void,
+    onError?: (err: Error) => void
+  ): () => void {
+    const { db } = this.ensureInit();
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+
+    unsub = onSnapshot(
+      doc(db, 'public_orders', orderId),
+      (snap) => {
+        if (disposed) return;
+        const ord = snap.exists() ? (snap.data() as PublicOrder) : null;
+        onData(ord);
+        if (ord && (ord.status === 'completed' || ord.status === 'cancelled')) {
+          disposed = true;
+          unsub?.();
+        }
+      },
+      (err) => {
+        if (disposed) return;
+        onError?.(err instanceof Error ? err : new Error('Không thể theo dõi đơn hàng theo thời gian thực.'));
+      }
+    );
+
+    return () => {
+      disposed = true;
+      unsub?.();
+    };
+  }
+
+  async togglePublicOrderItemCheck(
+    storeId: string,
+    orderId: string,
+    lineId: string,
+    checked: boolean,
+    actor: AuthSession
+  ): Promise<void> {
+    const { auth, db } = this.ensureInit();
+    const isOwnerSignedIn = Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+    const remoteRef = doc(db, 'stores', storeId, 'remote_orders', orderId);
+    const pubRef = doc(db, 'public_orders', orderId);
+
+    const remoteSnap = await getDoc(remoteRef);
+    const live = (remoteSnap.exists()
+      ? remoteSnap.data()
+      : (await getDoc(pubRef)).data()) as PublicOrder | undefined;
+    if (!live) return;
+
+    const now = Date.now();
+    const nextItems = (live.items || []).map((it) =>
+      it.lineId === lineId ? { ...it, checked: Boolean(checked) } : it
+    );
+    const authMeta =
+      !isOwnerSignedIn && actor.staffCredentialHash
+        ? { staffCredentialHash: actor.staffCredentialHash, staffId: actor.uid }
+        : {};
+
+    const updated = stripUndefinedDeep<PublicOrder>({
+      ...live,
+      items: nextItems,
+      updatedAt: now,
+      ...authMeta,
+    });
+
+    const batch = writeBatch(db);
+    batch.set(remoteRef, updated);
+    batch.set(pubRef, updated);
+    await batch.commit();
+  }
+
+  async transitionPublicOrderStatus(
+    storeId: string,
+    orderId: string,
+    nextStatus: PublicOrderStatus,
+    actor: AuthSession,
+    meta?: { shipperName?: string; shipperPhone?: string; cancelReason?: string }
+  ): Promise<PublicOrder> {
+    const { auth, db } = this.ensureInit();
+    const isOwnerSignedIn = Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+
+    const remoteRef = doc(db, 'stores', storeId, 'remote_orders', orderId);
+    const pubRef = doc(db, 'public_orders', orderId);
+    const [remoteSnap, pubSnap, storeSnap] = await Promise.all([
+      getDoc(remoteRef),
+      getDoc(pubRef).catch(() => null),
+      getDoc(doc(db, 'stores', storeId)),
+    ]);
+
+    const pub = (remoteSnap.exists()
+      ? remoteSnap.data()
+      : pubSnap?.exists()
+        ? pubSnap.data()
+        : undefined) as PublicOrder | undefined;
+    if (!pub) throw new Error('Không tìm thấy đơn đặt hàng.');
+
+    const storeData = storeSnap.data() as StoreProfile | undefined;
+    const now = Date.now();
+    const isTerminal = nextStatus === 'completed' || nextStatus === 'cancelled';
+    const authMeta =
+      !isOwnerSignedIn && actor.staffCredentialHash
+        ? { staffCredentialHash: actor.staffCredentialHash, staffId: actor.uid }
+        : {};
+
+    const updated = stripUndefinedDeep<PublicOrder>({
+      ...pub,
+      status: nextStatus,
+      activeForStoreId: isTerminal ? null : storeId,
+      active: !isTerminal,
+      processedBy: actor.name,
+      ...authMeta,
+      updatedAt: now,
+      ...(nextStatus === 'preparing' ? { acceptedAt: pub.acceptedAt || now } : {}),
+      ...(nextStatus === 'delivering'
+        ? {
+            deliveringAt: now,
+            ...(meta?.shipperName?.trim() ? { shipperName: meta.shipperName.trim() } : {}),
+            ...(meta?.shipperPhone?.trim() ? { shipperPhone: normalizePhone(meta.shipperPhone) } : {}),
+          }
+        : {}),
+      ...(nextStatus === 'cancelled'
+        ? {
+            cancelledAt: now,
+            cancelReason: meta?.cancelReason?.trim() || 'Quán tạm hủy đơn',
+          }
+        : {}),
+      ...(nextStatus === 'completed' ? { completedAt: now } : {}),
+    });
+
+    const batch = writeBatch(db);
+    const normPhone = normalizePhone(updated.customerPhone || '');
+
+    if (nextStatus === 'preparing' && normPhone.length >= 9 && updated.fulfillment !== 'table') {
+      const custRef = doc(db, 'stores', storeId, 'customers', normPhone);
+      const custSnap = await getDoc(custRef).catch(() => null);
+      if (custSnap?.exists()) {
+        const existingCust = custSnap.data() as CustomerProfile;
+        batch.update(custRef, {
+          name: updated.customerName || existingCust.name,
+          ...(updated.customerAddress ? { address: updated.customerAddress } : {}),
+          lastVisitAt: now,
+        });
+      } else {
+        batch.set(custRef, {
+          id: normPhone,
+          phone: normPhone,
+          name: updated.customerName || `Khách ${normPhone.slice(-4)}`,
+          ...(updated.customerAddress ? { address: updated.customerAddress } : {}),
+          group: 'regular',
+          points: 0,
+          totalSpent: 0,
+          visitCount: 0,
+          lastVisitAt: now,
+          createdAt: now,
+        } satisfies CustomerProfile);
+      }
+    }
+
+    if (nextStatus === 'completed' && !updated.posOrderId) {
+      const [menuSnap, custSnap, ingSnap, shiftSnap] = await Promise.all([
+        getDocs(collection(db, 'stores', storeId, 'menu_items')),
+        normPhone.length >= 9 ? getDoc(doc(db, 'stores', storeId, 'customers', normPhone)).catch(() => null) : Promise.resolve(null),
+        isOwnerSignedIn ? getDocs(collection(db, 'stores', storeId, 'ingredients')).catch(() => null) : Promise.resolve(null),
+        isOwnerSignedIn
+          ? getDocs(query(collection(db, 'stores', storeId, 'shifts'), where('status', '==', 'open'))).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      const menuItems = menuSnap.docs.map((d) => d.data() as MenuItem);
+      const menuMap = new Map(menuItems.map((m) => [m.id, m]));
+      const ingredients = ingSnap ? ingSnap.docs.map((d) => d.data() as Ingredient) : [];
+      const storeToppings = resolveStoreToppings(storeData?.toppings);
+      const toppingCostMap = new Map(
+        storeToppings.map((tp) => {
+          const ingCost = (tp.recipe || []).reduce((acc, r) => {
+            const ing = ingredients.find((i) => i.id === r.ingredientId);
+            return acc + (ing ? computeIngredientUnitCost(ing) * r.quantity : 0);
+          }, 0);
+          return [tp.id, ingCost];
+        })
+      );
+
+      const posOrderId = generateId('ord');
+      const createdItems: OrderItem[] = [];
+      let totalCogs = 0;
+
+      for (const line of updated.items) {
+        const menuItem = menuMap.get(line.menuItemId);
+        const baseCogs =
+          menuItem && ingredients.length > 0
+            ? computeRecipeCogs(menuItem, ingredients, menuItems).cogs
+            : 0;
+        const toppingsCogs = (line.toppings || []).reduce(
+          (acc, t) => acc + (toppingCostMap.get(t.id) || 0),
+          0
+        );
+        const unitCogs = Math.round((baseCogs + toppingsCogs) * 100) / 100;
+        totalCogs += unitCogs * line.quantity;
+
+        const itemId = generateId('item');
+        const orderItem = stripUndefinedDeep<OrderItem>({
+          id: itemId,
+          orderId: posOrderId,
+          tableId: updated.tableId || 'online_channel',
+          tableName: updated.tableName || (updated.fulfillment === 'pickup' ? 'Tự đến lấy' : 'Đặt từ xa'),
+          menuItemId: line.menuItemId,
+          menuItemName: line.menuItemName,
+          unit: line.unit || (line.isDrink ? 'Ly' : 'Phần'),
+          quantity: line.quantity,
+          basePrice: line.basePrice,
+          unitPrice: line.unitPrice,
+          unitCogs,
+          size: line.size,
+          sugar: line.sugar,
+          ice: line.ice,
+          toppings: line.toppings || [],
+          note: line.note || '',
+          status: 'active',
+          prepared: true,
+          orderedByName: `Khách Online (${updated.customerName})`,
+          orderedByRole: 'order',
+          orderedAt: updated.createdAt,
+          updatedAt: now,
+        });
+        createdItems.push(orderItem);
+        batch.set(doc(db, 'stores', storeId, 'order_items', itemId), orderItem);
+      }
+
+      const loyaltyCfg = resolveLoyaltyConfig(storeData?.loyaltyConfig);
+      const ptsEarned = normPhone.length >= 9 ? computeLoyaltyPointsEarned(updated.totalAmount, loyaltyCfg) : 0;
+      const paymentMethod = updated.paymentMethod === 'vietqr' ? 'transfer' : 'cash';
+
+      const posOrder = stripUndefinedDeep<Order>({
+        id: posOrderId,
+        orderCode: updated.orderCode,
+        tableId: updated.tableId || 'online_channel',
+        tableName: updated.fulfillment === 'pickup' ? 'Online · Tự đến lấy' : 'Online · Đặt từ xa',
+        channel: 'takeaway',
+        platformFeePercent: 0,
+        platformFeeAmount: 0,
+        status: 'paid',
+        subtotal: updated.subtotal,
+        discountType: 'amount',
+        discountValue: updated.discountAmount,
+        discountAmount: updated.discountAmount,
+        promotionCode: updated.voucherCode,
+        promotionName: updated.voucherName,
+        pointsEarned: ptsEarned || undefined,
+        customerId: normPhone || undefined,
+        customerPhone: normPhone || undefined,
+        customerName: updated.customerName,
+        orderNote: updated.orderNote,
+        orderType: 'online',
+        delivery: {
+          onlineChannel: 'self_delivery',
+          carrier: 'Tự giao',
+          shippingFee: updated.shippingFee,
+          trackingCode: updated.orderCode,
+          address: updated.customerAddress || 'Khách tự đến lấy tại quán',
+          deliveryStatus: 'completed',
+          codAmount: 0,
+        },
+        vatPercent: 0,
+        vatAmount: 0,
+        totalAmount: updated.totalAmount,
+        totalCogs: Math.round(totalCogs * 100) / 100,
+        paymentMethod,
+        cashPaid: paymentMethod === 'cash' ? updated.totalAmount : 0,
+        transferPaid: paymentMethod === 'transfer' ? updated.totalAmount : 0,
+        changeGiven: 0,
+        createdByName: updated.customerName,
+        paidByName: actor.name,
+        createdAt: updated.createdAt,
+        paidAt: now,
+      });
+
+      batch.set(doc(db, 'stores', storeId, 'orders', posOrderId), posOrder);
+      updated.posOrderId = posOrderId;
+
+      if (normPhone.length >= 9) {
+        const custRef = doc(db, 'stores', storeId, 'customers', normPhone);
+        if (custSnap?.exists()) {
+          const existingCust = custSnap.data() as CustomerProfile;
+          batch.update(custRef, {
+            name: updated.customerName || existingCust.name,
+            ...(updated.customerAddress ? { address: updated.customerAddress } : {}),
+            points: (existingCust.points || 0) + ptsEarned,
+            totalSpent: increment(updated.totalAmount),
+            visitCount: increment(1),
+            lastVisitAt: now,
+          });
+        } else {
+          batch.set(custRef, {
+            id: normPhone,
+            phone: normPhone,
+            name: updated.customerName || `Khách ${normPhone.slice(-4)}`,
+            ...(updated.customerAddress ? { address: updated.customerAddress } : {}),
+            group: 'regular',
+            points: ptsEarned,
+            totalSpent: updated.totalAmount,
+            visitCount: 1,
+            lastVisitAt: now,
+            createdAt: now,
+          } satisfies CustomerProfile);
+        }
+      }
+
+      if (isOwnerSignedIn && ingSnap) {
+        const deductions = computeStockDeductions(createdItems, menuItems, storeToppings);
+        ingSnap.docs.forEach((d) => {
+          const ing = d.data() as Ingredient;
+          const used = deductions[ing.id];
+          if (used && used > 0) {
+            const roundedUsed = Math.round(used * 100) / 100;
+            const nextStock = Math.max(0, Math.round((ing.currentStock - roundedUsed) * 100) / 100);
+            batch.update(d.ref, { currentStock: nextStock });
+            const movId = generateId('mov');
+            batch.set(doc(db, 'stores', storeId, 'stock_movements', movId), {
+              id: movId,
+              ingredientId: ing.id,
+              ingredientName: ing.name,
+              baseUnit: ing.baseUnit,
+              type: 'sale',
+              deltaBaseQty: -roundedUsed,
+              previousStock: ing.currentStock,
+              newStock: nextStock,
+              unitCostAtTime: Math.round(computeIngredientUnitCost(ing) * 100) / 100,
+              referenceCode: updated.orderCode,
+              note: `Xuất bán Đặt từ xa (${updated.customerName})`,
+              actorName: actor.name,
+              createdAt: now,
+            } satisfies StockMovement);
+          }
+        });
+      }
+
+      if (isOwnerSignedIn && shiftSnap && !shiftSnap.empty) {
+        const sDoc = shiftSnap.docs[0];
+        batch.update(sDoc.ref, {
+          cashSales: increment(paymentMethod === 'cash' ? updated.totalAmount : 0),
+          transferSales: increment(paymentMethod === 'transfer' ? updated.totalAmount : 0),
+        });
+      }
+    }
+
+    if (nextStatus === 'cancelled') {
+      const logId = generateId('log');
+      batch.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+        id: logId,
+        action: 'online_order',
+        actorName: actor.name,
+        actorRole: actor.role,
+        details: `Hủy đơn đặt từ xa ${updated.orderCode} (${updated.customerName}) — ${updated.cancelReason}`,
+        amountImpact: -updated.totalAmount,
+        createdAt: now,
+      } satisfies AuditLog);
+    }
+
+    batch.set(remoteRef, updated);
+    batch.set(pubRef, updated);
+    await batch.commit();
+    return updated;
+  }
+
+  async approvePublicTableOrder(
+    storeId: string,
+    orderId: string,
+    actor: AuthSession
+  ): Promise<{ order: Order; tableName: string; itemCount: number }> {
+    const { auth, db } = this.ensureInit();
+    const isOwnerSignedIn = Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+
+    const remoteRef = doc(db, 'stores', storeId, 'remote_orders', orderId);
+    const pubRef = doc(db, 'public_orders', orderId);
+    const [remoteSnap, storeSnap, menuSnap, ingSnap] = await Promise.all([
+      getDoc(remoteRef),
+      getDoc(doc(db, 'stores', storeId)),
+      getDocs(collection(db, 'stores', storeId, 'menu_items')),
+      isOwnerSignedIn
+        ? getDocs(collection(db, 'stores', storeId, 'ingredients')).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    if (!remoteSnap.exists()) throw new Error('Không tìm thấy yêu cầu gọi món tại bàn.');
+    const initialPub = remoteSnap.data() as PublicOrder;
+    if (initialPub.status !== 'pending') {
+      throw new Error('Đơn QR bàn này đã được xử lý trước đó.');
+    }
+    if (!initialPub.tableId) {
+      throw new Error('Đơn không có thông tin bàn hợp lệ.');
+    }
+
+    const storeData = storeSnap.data() as StoreProfile | undefined;
+    const menuItems = menuSnap.docs.map((d) => d.data() as MenuItem);
+    const menuMap = new Map(menuItems.map((m) => [m.id, m]));
+    const ingredients = ingSnap ? ingSnap.docs.map((d) => d.data() as Ingredient) : [];
+    const storeToppings = resolveStoreToppings(storeData?.toppings);
+
+    const toppingCostMap = new Map(
+      storeToppings.map((tp) => {
+        const ingCost = (tp.recipe || []).reduce((acc, r) => {
+          const ing = ingredients.find((i) => i.id === r.ingredientId);
+          return acc + (ing ? computeIngredientUnitCost(ing) * r.quantity : 0);
+        }, 0);
+        return [tp.id, ingCost];
+      })
+    );
+
+    const tableRef = doc(db, 'stores', storeId, 'tables', initialPub.tableId);
+    const now = Date.now();
+    const authMeta =
+      !isOwnerSignedIn && actor.staffCredentialHash
+        ? { staffCredentialHash: actor.staffCredentialHash, staffId: actor.uid }
+        : {};
+
+    return runTransaction(db, async (tx) => {
+      const liveRemoteSnap = await tx.get(remoteRef);
+      if (!liveRemoteSnap.exists()) throw new Error('Đơn QR bàn không còn tồn tại.');
+      const livePub = liveRemoteSnap.data() as PublicOrder;
+      if (livePub.status !== 'pending') {
+        throw new Error('Đơn QR này đã được thiết bị khác xử lý.');
+      }
+
+      const tableSnap = await tx.get(tableRef);
+      if (!tableSnap.exists()) throw new Error('Không tìm thấy bàn tương ứng.');
+      const table = tableSnap.data() as DiningTable;
+
+      let order: Order | null = null;
+      let orderRef = doc(db, 'stores', storeId, 'orders', generateId('ord'));
+      if (table.activeOrderId) {
+        const candidateRef = doc(db, 'stores', storeId, 'orders', table.activeOrderId);
+        const orderSnap = await tx.get(candidateRef);
+        if (orderSnap.exists()) {
+          const existing = orderSnap.data() as Order;
+          if (existing.status === 'open' || existing.status === 'waiting_payment') {
+            order = existing;
+            orderRef = candidateRef;
+          }
+        }
+      }
+
+      let openingNewTable = false;
+      if (!order) {
+        openingNewTable = true;
+        const defaultChannel: SalesChannel = table.zone === 'Mang về' ? 'takeaway' : 'dine_in';
+        order = {
+          id: orderRef.id,
+          orderCode: generateOrderCode(),
+          tableId: table.id,
+          tableName: table.name,
+          channel: defaultChannel,
+          platformFeePercent: 0,
+          platformFeeAmount: 0,
+          status: 'open',
+          subtotal: 0,
+          discountType: 'percent',
+          discountValue: 0,
+          discountAmount: 0,
+          vatPercent: 0,
+          vatAmount: 0,
+          totalAmount: 0,
+          totalCogs: 0,
+          paymentMethod: null,
+          cashPaid: 0,
+          transferPaid: 0,
+          changeGiven: 0,
+          createdByName: actor.name,
+          createdAt: now,
+          paidAt: null,
+        };
+      }
+
+      if (openingNewTable) {
+        tx.update(tableRef, {
+          activeOrderId: order.id,
+          status: 'serving',
+          openedAt: table.openedAt || now,
+        });
+      }
+
+      let addedSubtotal = 0;
+      let addedCogs = 0;
+      let itemUnits = 0;
+
+      for (const qItem of livePub.items) {
+        const menuItem = menuMap.get(qItem.menuItemId);
+        const baseCogs =
+          menuItem && ingredients.length > 0
+            ? computeRecipeCogs(menuItem, ingredients, menuItems).cogs
+            : 0;
+        const toppingsCogs = (qItem.toppings || []).reduce(
+          (acc, t) => acc + (toppingCostMap.get(t.id) || 0),
+          0
+        );
+        const unitCogs = Math.round((baseCogs + toppingsCogs) * 100) / 100;
+        const unitPrice = Math.max(
+          0,
+          menuItem
+            ? resolveMenuItemPriceForChannel(menuItem, order.channel) +
+                (qItem.unitPrice - qItem.basePrice)
+            : qItem.unitPrice
+        );
+
+        itemUnits += qItem.quantity;
+        addedSubtotal += unitPrice * qItem.quantity;
+        addedCogs += unitCogs * qItem.quantity;
+
+        const itemId = generateId('item');
+        const orderItem = stripUndefinedDeep<OrderItem>({
+          id: itemId,
+          orderId: order.id,
+          tableId: table.id,
+          tableName: table.name,
+          menuItemId: qItem.menuItemId,
+          menuItemName: qItem.menuItemName,
+          unit: qItem.unit || (qItem.isDrink ? 'Ly' : 'Phần'),
+          quantity: qItem.quantity,
+          basePrice: qItem.basePrice,
+          unitPrice,
+          unitCogs,
+          size: qItem.size,
+          sugar: qItem.sugar,
+          ice: qItem.ice,
+          toppings: qItem.toppings || [],
+          note: [qItem.note, livePub.orderNote ? `(QR: ${livePub.orderNote})` : '']
+            .filter(Boolean)
+            .join(' — '),
+          status: 'active',
+          prepared: false,
+          orderedByName: `Khách QR · Duyệt bởi ${actor.name}`,
+          orderedByRole: actor.role,
+          orderedAt: now,
+          updatedAt: now,
+        });
+        tx.set(doc(db, 'stores', storeId, 'order_items', itemId), orderItem);
+      }
+
+      const nextSubtotal = (order.subtotal || 0) + addedSubtotal;
+      const nextTotalCogs = Math.round(((order.totalCogs || 0) + addedCogs) * 100) / 100;
+      const discountAmt =
+        order.discountType === 'percent'
+          ? Math.round((nextSubtotal * (order.discountValue || 0)) / 100)
+          : Math.min(nextSubtotal, order.discountValue || 0);
+      const afterDiscount = Math.max(0, nextSubtotal - discountAmt - (order.pointsDiscount || 0));
+      const vatAmt = Math.round((afterDiscount * (order.vatPercent || 0)) / 100);
+      const totalAmt = afterDiscount + vatAmt;
+      const platFee = computePlatformFee(nextSubtotal, order.platformFeePercent || 0);
+
+      const nextOrder = stripUndefinedDeep<Order>({
+        ...order,
+        publicOrderIds: Array.from(new Set([...(order.publicOrderIds || []), livePub.id])),
+        subtotal: nextSubtotal,
+        discountAmount: discountAmt,
+        vatAmount: vatAmt,
+        totalAmount: totalAmt,
+        platformFeeAmount: platFee,
+        totalCogs: nextTotalCogs,
+      });
+
+      const updatedPub = stripUndefinedDeep<PublicOrder>({
+        ...livePub,
+        status: 'preparing',
+        acceptedAt: now,
+        processedBy: actor.name,
+        posOrderId: nextOrder.id,
+        activeForStoreId: null,
+        active: false,
+        updatedAt: now,
+        ...authMeta,
+      });
+
+      tx.set(orderRef, nextOrder);
+      tx.set(remoteRef, updatedPub);
+      tx.set(pubRef, updatedPub);
+
+      const logId = generateId('log');
+      tx.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+        id: logId,
+        action: 'qr_order',
+        actorName: actor.name,
+        actorRole: actor.role,
+        details: `Duyệt đơn QR tại ${table.name} (${itemUnits} món — Đơn ${nextOrder.orderCode})`,
+        amountImpact: livePub.totalAmount,
+        createdAt: now,
+      } satisfies AuditLog);
+
+      return { order: nextOrder, tableName: table.name, itemCount: itemUnits };
+    });
+  }
+
+  async submitPublicOrderRating(orderId: string, rating: number, feedback: string): Promise<void> {
+    const { db } = this.ensureInit();
+    const pubRef = doc(db, 'public_orders', orderId);
+    const snap = await getDoc(pubRef);
+    if (!snap.exists()) {
+      throw new Error('Không tìm thấy đơn hàng để đánh giá.');
+    }
+    const existing = snap.data() as PublicOrder;
+    if (existing.status !== 'completed') {
+      throw new Error('Chỉ đánh giá được sau khi đơn đã hoàn thành.');
+    }
+    if (existing.rating) {
+      throw new Error('Bạn đã đánh giá đơn hàng này trước đó.');
+    }
+
+    const safeRating = Math.min(5, Math.max(1, Math.round(rating)));
+    const safeFeedback = (feedback || '').trim().slice(0, 400);
+    const now = Date.now();
+    const ratingPatch = stripUndefined({
+      rating: safeRating,
+      feedback: safeFeedback || undefined,
+      ratedAt: now,
+      updatedAt: now,
+    });
+
+    await updateDoc(pubRef, ratingPatch);
+    if (existing.storeId) {
+      await updateDoc(doc(db, 'stores', existing.storeId, 'remote_orders', orderId), ratingPatch).catch(
+        () => undefined
+      );
+    }
+  }
+
+  async loadPublicOrderHistoryPage(
+    storeId: string,
+    options?: { limitCount?: number }
+  ): Promise<PublicOrder[]> {
+    const { auth, db } = this.ensureInit();
+    const lim = Math.max(10, Math.min(200, options?.limitCount ?? 30));
+
+    const [remoteSnap, pubOwnerSnap] = await Promise.all([
+      getDocs(query(collection(db, 'stores', storeId, 'remote_orders'), orderBy('createdAt', 'desc'), limit(lim + 40))).catch(
+        () => null
+      ),
+      auth.currentUser && !auth.currentUser.isAnonymous
+        ? getDocs(query(collection(db, 'public_orders'), where('ownerUid', '==', auth.currentUser.uid), limit(lim + 60))).catch(
+            () => null
+          )
+        : Promise.resolve(null),
+    ]);
+
+    const ratingLookup = new Map<string, PublicOrder>();
+    pubOwnerSnap?.docs.forEach((d) => {
+      const data = d.data() as PublicOrder;
+      if (data.storeId === storeId && (data.status === 'completed' || data.status === 'cancelled')) {
+        ratingLookup.set(data.id, data);
+      }
+    });
+
+    const combined = new Map<string, PublicOrder>();
+    remoteSnap?.docs.forEach((d) => {
+      const o = d.data() as PublicOrder;
+      if (o.status === 'completed' || o.status === 'cancelled') {
+        const pubCopy = ratingLookup.get(o.id);
+        combined.set(o.id, pubCopy?.rating ? { ...o, ...pubCopy } : o);
+      }
+    });
+    ratingLookup.forEach((pubCopy, id) => {
+      if (!combined.has(id)) combined.set(id, pubCopy);
+    });
+
+    return Array.from(combined.values())
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, lim);
   }
 
   async bulkRestockIngredients(

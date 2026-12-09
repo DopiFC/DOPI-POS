@@ -10,6 +10,7 @@ import type {
   BankConfig,
   CashShift,
   ChannelCommissionConfig,
+  DeliverySettings,
   Ingredient,
   LoyaltyConfig,
   LoyaltyRewardRule,
@@ -434,16 +435,40 @@ export function isPromotionInHappyHour(promo: Pick<Promotion, 'happyHourStart' |
   return currMin >= startMin || currMin <= endMin;
 }
 
+export function resolveDeliverySettings(cfg?: Partial<DeliverySettings>): DeliverySettings {
+  return {
+    onlineOpen: cfg?.onlineOpen ?? true,
+    pausedMessage:
+      typeof cfg?.pausedMessage === 'string' && cfg.pausedMessage.trim()
+        ? cfg.pausedMessage.trim()
+        : 'Quán đang quá tải, vui lòng quay lại sau 30 phút.',
+    estimatedTimeText:
+      typeof cfg?.estimatedTimeText === 'string' && cfg.estimatedTimeText.trim()
+        ? cfg.estimatedTimeText.trim()
+        : '15 - 25 phút',
+    defaultShippingFee: Math.max(0, Math.round(Number(cfg?.defaultShippingFee ?? 15000) || 0)),
+    freeshipThreshold: Math.max(0, Math.round(Number(cfg?.freeshipThreshold ?? 150000) || 0)),
+    minOrderAmount: Math.max(0, Math.round(Number(cfg?.minOrderAmount ?? 30000) || 0)),
+  };
+}
+
 export function evaluatePromotionDiscount(
-  promo: Promotion,
+  promo: Pick<Promotion, 'active' | 'discountType' | 'discountValue' | 'minOrderAmount' | 'happyHourStart' | 'happyHourEnd' | 'expiresAt'>,
   subtotal: number,
-  nowTs: number = Date.now()
-): { eligible: boolean; discountAmount: number; reason?: string } {
-  if (!promo.active) return { eligible: false, discountAmount: 0, reason: 'Khuyến mãi đang tắt' };
+  nowTs: number = Date.now(),
+  shippingFee: number = 0
+): { eligible: boolean; discountAmount: number; shippingDiscount: number; reason?: string } {
+  if (!promo.active) {
+    return { eligible: false, discountAmount: 0, shippingDiscount: 0, reason: 'Khuyến mãi đang tắt' };
+  }
+  if (typeof promo.expiresAt === 'number' && promo.expiresAt > 0 && nowTs > promo.expiresAt) {
+    return { eligible: false, discountAmount: 0, shippingDiscount: 0, reason: 'Mã đã hết hạn' };
+  }
   if (subtotal < (promo.minOrderAmount || 0)) {
     return {
       eligible: false,
       discountAmount: 0,
+      shippingDiscount: 0,
       reason: `Đơn tối thiểu ${formatVnd(promo.minOrderAmount)}`,
     };
   }
@@ -451,14 +476,20 @@ export function evaluatePromotionDiscount(
     return {
       eligible: false,
       discountAmount: 0,
+      shippingDiscount: 0,
       reason: `Chỉ áp dụng ${promo.happyHourStart} - ${promo.happyHourEnd}`,
     };
+  }
+  if (promo.discountType === 'freeship') {
+    const cap = promo.discountValue > 0 ? Math.round(promo.discountValue) : Math.max(0, Math.round(shippingFee));
+    const shippingDiscount = Math.min(Math.max(0, Math.round(shippingFee)), cap);
+    return { eligible: true, discountAmount: 0, shippingDiscount };
   }
   const discountAmount =
     promo.discountType === 'percent'
       ? Math.round((subtotal * Math.min(100, Math.max(0, promo.discountValue))) / 100)
       : Math.min(subtotal, Math.max(0, Math.round(promo.discountValue)));
-  return { eligible: true, discountAmount };
+  return { eligible: true, discountAmount, shippingDiscount: 0 };
 }
 
 export function computeIngredientUnitCost(ingredient: Pick<Ingredient, 'lastImportPrice' | 'conversionRate'>): number {

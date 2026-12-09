@@ -1,4 +1,4 @@
-import { Component, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Component, Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   BarChart3,
   BookOpen,
@@ -22,24 +22,9 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { AuthScreen } from './components/AuthScreen';
-import { AdminKeyView } from './components/AdminKeyView';
-import { CashShiftView } from './components/CashShiftView';
-import { CustomersView } from './components/CustomersView';
-import { DebtsView } from './components/DebtsView';
-import { EmailVerificationGate } from './components/EmailVerificationGate';
 import { GuestMenuView } from './components/GuestMenuView';
-import { InventoryView } from './components/InventoryView';
-import { MenuManageView } from './components/MenuManageView';
-import { NotificationBell } from './components/NotificationBell';
-import { OnlineOrdersView } from './components/OnlineOrdersView';
-import { PosView } from './components/PosView';
-import { ReportsAuditView } from './components/ReportsAuditView';
-import { SettingsView } from './components/SettingsView';
-import { StaffAttendancePill } from './components/StaffAttendancePill';
-import { StaffManageView } from './components/StaffManageView';
+import { PublicOrderTrackView } from './components/PublicOrderTrackView';
 import { ToastContainer } from './components/ToastContainer';
-import { UpgradeModal } from './components/UpgradeModal';
 import { DOPI_INCOME_APP_URL, SUPER_ADMIN_EMAIL } from './config/firebaseConfig';
 import { dopiBackend } from './services/backend';
 import { describeSyncError } from './utils/syncErrors';
@@ -50,9 +35,36 @@ import {
   ZALO_BUY_KEY_URL,
   type OrderAlertNotification,
 } from './utils/notifications';
-import { parseGuestQrHash } from './utils/posFeatureMath';
+import { parsePublicHashRoute } from './utils/posFeatureMath';
 import { computeStoreLicenseState, formatCompactLicenseRemaining, formatCountdown, generateId } from './utils/posMath';
 import { playChime } from './utils/sound';
+
+const AuthScreen = lazy(() => import('./components/AuthScreen').then((m) => ({ default: m.AuthScreen })));
+const AdminKeyView = lazy(() => import('./components/AdminKeyView').then((m) => ({ default: m.AdminKeyView })));
+const CashShiftView = lazy(() => import('./components/CashShiftView').then((m) => ({ default: m.CashShiftView })));
+const CustomersView = lazy(() => import('./components/CustomersView').then((m) => ({ default: m.CustomersView })));
+const DebtsView = lazy(() => import('./components/DebtsView').then((m) => ({ default: m.DebtsView })));
+const EmailVerificationGate = lazy(() =>
+  import('./components/EmailVerificationGate').then((m) => ({ default: m.EmailVerificationGate }))
+);
+const InventoryView = lazy(() => import('./components/InventoryView').then((m) => ({ default: m.InventoryView })));
+const MenuManageView = lazy(() => import('./components/MenuManageView').then((m) => ({ default: m.MenuManageView })));
+const NotificationBell = lazy(() =>
+  import('./components/NotificationBell').then((m) => ({ default: m.NotificationBell }))
+);
+const OnlineOrdersView = lazy(() =>
+  import('./components/OnlineOrdersView').then((m) => ({ default: m.OnlineOrdersView }))
+);
+const PosView = lazy(() => import('./components/PosView').then((m) => ({ default: m.PosView })));
+const ReportsAuditView = lazy(() =>
+  import('./components/ReportsAuditView').then((m) => ({ default: m.ReportsAuditView }))
+);
+const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
+const StaffAttendancePill = lazy(() =>
+  import('./components/StaffAttendancePill').then((m) => ({ default: m.StaffAttendancePill }))
+);
+const StaffManageView = lazy(() => import('./components/StaffManageView').then((m) => ({ default: m.StaffManageView })));
+const UpgradeModal = lazy(() => import('./components/UpgradeModal').then((m) => ({ default: m.UpgradeModal })));
 
 interface NavItemConfig {
   id: NavTab;
@@ -77,7 +89,7 @@ const ALL_NAV_ITEMS: NavItemConfig[] = [
 
 function getAllowedTabs(session: AuthSession): NavTab[] {
   if (session.role === 'order') {
-    return ['pos'];
+    return ['pos', 'online'];
   }
   if (session.role === 'cashier') {
     return ['pos', 'online', 'customers', 'debts'];
@@ -162,21 +174,51 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
 }
 
 function AppRouteGate() {
-  const [guestRoute, setGuestRoute] = useState<{ store: string; table: string } | null>(() =>
-    typeof window !== 'undefined' ? parseGuestQrHash(window.location.hash) : null
+  const [publicRoute, setPublicRoute] = useState(() =>
+    typeof window !== 'undefined' ? parsePublicHashRoute(window.location.hash) : null
   );
 
   useEffect(() => {
-    const syncGuestHash = () => setGuestRoute(parseGuestQrHash(window.location.hash));
-    window.addEventListener('hashchange', syncGuestHash);
-    return () => window.removeEventListener('hashchange', syncGuestHash);
+    const syncPublicHash = () => setPublicRoute(parsePublicHashRoute(window.location.hash));
+    window.addEventListener('hashchange', syncPublicHash);
+    return () => window.removeEventListener('hashchange', syncPublicHash);
   }, []);
 
-  if (guestRoute) {
-    return <GuestMenuView storeIdentifier={guestRoute.store} tableId={guestRoute.table} />;
+  if (publicRoute?.kind === 'order') {
+    return (
+      <GuestMenuView
+        storeIdentifier={publicRoute.store}
+        mode={publicRoute.mode}
+        tableId={publicRoute.table}
+      />
+    );
   }
 
-  return <AppInner />;
+  if (publicRoute?.kind === 'track') {
+    return (
+      <PublicOrderTrackView
+        storeIdentifier={publicRoute.store}
+        orderId={publicRoute.order}
+      />
+    );
+  }
+
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
+          <div className="text-center space-y-2.5">
+            <div className="w-10 h-10 rounded-xl bg-[#0F172A] text-white flex items-center justify-center mx-auto">
+              <Coffee className="w-5 h-5" />
+            </div>
+            <p className="text-sm font-semibold text-slate-700">Đang khởi động DOPI POS...</p>
+          </div>
+        </div>
+      }
+    >
+      <AppInner />
+    </Suspense>
+  );
 }
 
 export default function App() {
@@ -501,8 +543,10 @@ function AppInner() {
           );
         }
 
-        // Real-time QR self-order notification + chime
+        // Real-time QR & Remote Link self-order notifications + chime
         const pendingQrs = (nextSnap.qrOrders || []).filter((q) => q.status === 'pending');
+        const pendingPublicOrders = (nextSnap.remoteOrders || []).filter((o) => o.status === 'pending');
+
         if (!firstSnapshotRef.current) {
           for (const q of pendingQrs) {
             if (!seenQrOrderIdsRef.current.has(q.id)) {
@@ -515,8 +559,29 @@ function AppInner() {
               );
             }
           }
+          for (const ro of pendingPublicOrders) {
+            if (!seenQrOrderIdsRef.current.has(ro.id)) {
+              const unitCount = (ro.items || []).reduce((s, it) => s + it.quantity, 0);
+              if (ro.fulfillment === 'table') {
+                pushToast(
+                  'order',
+                  `🔔 ${ro.tableName || 'Bàn khách'} vừa quét QR gọi ${unitCount} món — Chờ duyệt`,
+                  `Ước tính ${ro.totalAmount.toLocaleString('vi-VN')}đ · Bấm Duyệt ngay trên Sơ đồ bàn.`,
+                  ro.id
+                );
+              } else {
+                pushToast(
+                  'order',
+                  `🛵 Đơn giao mới từ ${ro.customerName} - ${ro.totalAmount.toLocaleString('vi-VN')}đ`,
+                  `${ro.fulfillment === 'pickup' ? 'Tự đến lấy tại quán' : 'Giao tận nơi'} · ${unitCount} món (${ro.orderCode})`,
+                  ro.id
+                );
+              }
+            }
+          }
         }
         pendingQrs.forEach((q) => seenQrOrderIdsRef.current.add(q.id));
+        pendingPublicOrders.forEach((ro) => seenQrOrderIdsRef.current.add(ro.id));
 
         firstSnapshotRef.current = false;
         setSnapshot(nextSnap);
@@ -581,11 +646,17 @@ function AppInner() {
 
   const activeOnlineCount = useMemo(() => {
     if (!snapshot) return 0;
-    return snapshot.orders.filter(
+    const legacyCount = snapshot.orders.filter(
       (o) =>
         (o.orderType === 'online' || Boolean(o.delivery)) &&
         (o.delivery?.deliveryStatus === 'pending' || o.delivery?.deliveryStatus === 'shipping')
     ).length;
+    const remoteCount = (snapshot.remoteOrders || []).filter(
+      (r) =>
+        r.fulfillment !== 'table' &&
+        (r.status === 'pending' || r.status === 'preparing' || r.status === 'delivering')
+    ).length;
+    return legacyCount + remoteCount;
   }, [snapshot]);
 
   const handleCopyStoreCode = useCallback(async () => {

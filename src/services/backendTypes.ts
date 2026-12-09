@@ -18,6 +18,11 @@ import type {
   OrderItem,
   PaymentMethod,
   Promotion,
+  PublicMenuSnapshot,
+  PublicOrder,
+  PublicOrderFulfillment,
+  PublicOrderPaymentMethod,
+  PublicOrderStatus,
   PurchaseOrder,
   PurchaseOrderLine,
   QrOrder,
@@ -135,6 +140,21 @@ export interface SubmitGuestQrOrderPayload {
   items: QrOrderItemInput[];
 }
 
+export interface SubmitPublicOrderPayload {
+  orderId: string;
+  storeId: string;
+  fulfillment: PublicOrderFulfillment;
+  tableId?: string;
+  tableName?: string;
+  customerName: string;
+  customerPhone: string;
+  customerAddress?: string;
+  orderNote?: string;
+  paymentMethod: PublicOrderPaymentMethod;
+  voucherCode?: string;
+  items: QrOrderItemInput[];
+}
+
 export interface SplitBillSelection {
   orderItemId: string;
   quantity: number;
@@ -207,6 +227,7 @@ export interface DopiBackend {
         | 'channelCommissions'
         | 'loyaltyConfig'
         | 'toppings'
+        | 'deliverySettings'
       >
     >
   ): Promise<void>;
@@ -216,6 +237,7 @@ export interface DopiBackend {
   deleteTable(storeId: string, tableId: string): Promise<void>;
   addOrderItem(storeId: string, payload: AddOrderItemPayload): Promise<{ order: Order; item: OrderItem }>;
   updateOrderItemQuantity(storeId: string, orderItemId: string, newQuantity: number): Promise<void>;
+  toggleOrderItemPrepared(storeId: string, orderItemId: string, prepared: boolean): Promise<void>;
   cancelOrderItem(storeId: string, orderItemId: string, actor: AuthSession, reason?: string): Promise<void>;
   updateOrderChannel(storeId: string, orderId: string, channel: SalesChannel, platformFeePercent: number): Promise<void>;
   setTableWaitingPayment(storeId: string, tableId: string, orderId: string, status: TableStatus): Promise<void>;
@@ -306,6 +328,43 @@ export interface DopiBackend {
     actor: AuthSession
   ): Promise<{ order: Order; tableName: string; itemCount: number }>;
   rejectQrOrder(storeId: string, qrOrderId: string, actor: AuthSession): Promise<void>;
+
+  // Remote Delivery / Pickup / Table Snapshot Ordering & Live Tracking
+  syncPublicMenuSnapshot(storeId: string): Promise<PublicMenuSnapshot>;
+  loadPublicMenuSnapshot(
+    storeIdentifier: string,
+    options?: { forceRefresh?: boolean }
+  ): Promise<PublicMenuSnapshot>;
+  submitPublicOrder(payload: SubmitPublicOrderPayload): Promise<PublicOrder>;
+  subscribePublicOrder(
+    orderId: string,
+    onData: (order: PublicOrder | null) => void,
+    onError?: (err: Error) => void
+  ): () => void;
+  togglePublicOrderItemCheck(
+    storeId: string,
+    orderId: string,
+    lineId: string,
+    checked: boolean,
+    actor: AuthSession
+  ): Promise<void>;
+  transitionPublicOrderStatus(
+    storeId: string,
+    orderId: string,
+    nextStatus: PublicOrderStatus,
+    actor: AuthSession,
+    meta?: { shipperName?: string; shipperPhone?: string; cancelReason?: string }
+  ): Promise<PublicOrder>;
+  approvePublicTableOrder(
+    storeId: string,
+    orderId: string,
+    actor: AuthSession
+  ): Promise<{ order: Order; tableName: string; itemCount: number }>;
+  submitPublicOrderRating(orderId: string, rating: number, feedback: string): Promise<void>;
+  loadPublicOrderHistoryPage(
+    storeId: string,
+    options?: { limitCount?: number }
+  ): Promise<PublicOrder[]>;
 
   // Staff Attendance & Payroll Time Logs
   checkInStaff(storeId: string, actor: AuthSession): Promise<TimeLog>;

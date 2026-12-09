@@ -86,6 +86,15 @@ export interface BankConfig {
   accountName: string;
 }
 
+export interface DeliverySettings {
+  onlineOpen: boolean;
+  pausedMessage?: string;
+  estimatedTimeText?: string;
+  defaultShippingFee: number;
+  freeshipThreshold: number;
+  minOrderAmount: number;
+}
+
 export interface StoreProfile {
   id: string;
   storeCode: string; // VD: DOPI-4829
@@ -103,6 +112,7 @@ export interface StoreProfile {
   channelCommissions?: ChannelCommissionConfig;
   loyaltyConfig?: LoyaltyConfig;
   toppings?: ToppingOption[];
+  deliverySettings?: DeliverySettings;
   createdAt: number;
   trialEndsAt: number;
   licenseEndsAt: number | null;
@@ -183,12 +193,21 @@ export interface Promotion {
   id: string;
   code: string;
   name: string;
-  discountType: 'percent' | 'amount';
+  discountType: 'percent' | 'amount' | 'freeship';
   discountValue: number;
   minOrderAmount: number;
   happyHourStart?: string; // HH:mm VD: "14:00"
   happyHourEnd?: string; // HH:mm VD: "17:00"
+  expiresAt?: number | null;
   active: boolean;
+  createdAt: number;
+}
+
+export interface CustomerReview {
+  orderId: string;
+  orderCode: string;
+  rating: number;
+  feedback?: string;
   createdAt: number;
 }
 
@@ -205,6 +224,11 @@ export interface CustomerProfile {
   visitCount: number;
   lastVisitAt: number;
   createdAt: number;
+  avgRating?: number;
+  ratingCount?: number;
+  lastRating?: number;
+  lastFeedback?: string;
+  recentReviews?: CustomerReview[];
 }
 
 export interface DebtPaymentLog {
@@ -260,6 +284,7 @@ export interface OrderItem {
   toppings: SelectedTopping[];
   note: string;
   status: OrderItemStatus;
+  prepared?: boolean;
   /** Legacy compatibility field for pre-upgrade Firestore docs */
   kdsStatus?: string;
   orderedByName: string;
@@ -296,6 +321,7 @@ export interface Order {
   orderNote?: string;
   orderType?: 'pos' | 'online';
   delivery?: OnlineDeliveryInfo;
+  publicOrderIds?: string[];
   debtId?: string;
   vatPercent: number;
   vatAmount: number;
@@ -568,6 +594,127 @@ export interface FixedCostItem {
   updatedAt: number;
 }
 
+export type PublicOrderFulfillment = 'delivery' | 'pickup' | 'table';
+export type PublicOrderStatus = 'pending' | 'preparing' | 'delivering' | 'completed' | 'cancelled';
+export type PublicOrderPaymentMethod = 'cod' | 'vietqr';
+
+export interface PublicMenuItemSnapshot {
+  id: string;
+  sku?: string;
+  name: string;
+  category: string;
+  unit?: string;
+  price: number;
+  originalPrice?: number;
+  description: string;
+  available: boolean;
+  isDrink: boolean;
+  accentColor: string;
+  imageUrl?: string;
+  isCombo?: boolean;
+  isPinned?: boolean;
+}
+
+export interface PublicVoucherSnapshot {
+  id: string;
+  code: string;
+  name: string;
+  discountType: 'percent' | 'amount' | 'freeship';
+  discountValue: number;
+  minOrderAmount: number;
+  happyHourStart?: string;
+  happyHourEnd?: string;
+  expiresAt?: number | null;
+}
+
+export interface PublicTableSnapshot {
+  id: string;
+  name: string;
+  zone?: string;
+}
+
+export interface PublicMenuSnapshot {
+  storeId: string;
+  storeCode: string;
+  ownerUid?: string;
+  storeName: string;
+  storeAddress?: string;
+  storePhone?: string;
+  logoBase64?: string;
+  bank?: BankConfig;
+  deliverySettings: DeliverySettings;
+  toppings: Array<{ id: string; name: string; price: number; available: boolean }>;
+  menuItems: PublicMenuItemSnapshot[];
+  vouchers: PublicVoucherSnapshot[];
+  tables: PublicTableSnapshot[];
+  updatedAt: number;
+}
+
+export interface PublicOrderItemLine {
+  lineId: string;
+  menuItemId: string;
+  menuItemName: string;
+  category?: string;
+  unit?: string;
+  basePrice: number;
+  quantity: number;
+  size: 'S' | 'M' | 'L';
+  sugar: string;
+  ice: string;
+  toppings: SelectedTopping[];
+  note: string;
+  isDrink: boolean;
+  unitPrice: number;
+  lineTotal: number;
+  checked?: boolean;
+}
+
+export interface PublicOrder {
+  id: string; // DP-YYMMDD-XXXXXX
+  orderCode: string;
+  storeId: string;
+  storeCode?: string;
+  ownerUid?: string;
+  activeForStoreId?: string | null;
+  active?: boolean;
+  storeName: string;
+  storePhone?: string;
+  fulfillment: PublicOrderFulfillment;
+  tableId?: string;
+  tableName?: string;
+  customerName: string;
+  customerPhone: string;
+  customerAddress?: string;
+  orderNote?: string;
+  paymentMethod: PublicOrderPaymentMethod;
+  items: PublicOrderItemLine[];
+  subtotal: number;
+  shippingFee: number;
+  voucherCode?: string;
+  voucherName?: string;
+  discountAmount: number;
+  totalAmount: number;
+  status: PublicOrderStatus;
+  estimatedTimeText?: string;
+  acceptedAt?: number;
+  deliveringAt?: number;
+  completedAt?: number;
+  cancelledAt?: number;
+  cancelReason?: string;
+  shipperName?: string;
+  shipperPhone?: string;
+  processedBy?: string;
+  staffId?: string;
+  staffCredentialHash?: string;
+  posOrderId?: string;
+  rating?: number;
+  feedback?: string;
+  ratedAt?: number;
+  bank?: BankConfig;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface StoreSnapshot {
   store: StoreProfile;
   tables: DiningTable[];
@@ -585,7 +732,15 @@ export interface StoreSnapshot {
   shifts: CashShift[];
   auditLogs: AuditLog[];
   qrOrders: QrOrder[];
+  remoteOrders: PublicOrder[];
   timeLogs: TimeLog[];
   fixedCosts: FixedCostItem[];
-  missingRulesCollections?: ('qr_orders' | 'time_logs' | 'fixed_costs')[];
+  missingRulesCollections?: (
+    | 'qr_orders'
+    | 'time_logs'
+    | 'fixed_costs'
+    | 'public_menus'
+    | 'remote_orders'
+    | 'public_orders'
+  )[];
 }

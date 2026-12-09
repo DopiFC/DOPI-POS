@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   Award,
   BookOpen,
@@ -10,13 +10,22 @@ import {
   Plus,
   Receipt,
   Search,
+  Star,
   Trash2,
   UserCheck,
   Users,
   X,
 } from 'lucide-react';
 import { dopiBackend } from '../services/backend';
-import type { CustomerGroup, CustomerProfile, Order, OrderItem, StoreSnapshot } from '../types/pos';
+import type {
+  CustomerGroup,
+  CustomerProfile,
+  CustomerReview,
+  Order,
+  OrderItem,
+  PublicOrder,
+  StoreSnapshot,
+} from '../types/pos';
 import {
   buildCsvContent,
   downloadCsvFile,
@@ -63,9 +72,23 @@ export function CustomersView({ snapshot, onNotify }: CustomersViewProps) {
   const [address, setAddress] = useState('');
   const [notes, setNotes] = useState('');
 
-  // Detail modal + invoice preview
+  // Detail modal + invoice preview + remote order reviews
   const [detailCustomer, setDetailCustomer] = useState<CustomerProfile | null>(null);
   const [receiptData, setReceiptData] = useState<{ order: Order; items: OrderItem[] } | null>(null);
+  const [remoteHistory, setRemoteHistory] = useState<PublicOrder[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    dopiBackend
+      .loadPublicOrderHistoryPage(snapshot.store.id, { limitCount: 100 })
+      .then((list) => {
+        if (active) setRemoteHistory(list);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [snapshot.store.id, snapshot.orders.length]);
 
   const activeLoyaltyRewards = useMemo(() => {
     const cfg = resolveLoyaltyConfig(snapshot.store.loyaltyConfig);
@@ -73,8 +96,24 @@ export function CustomersView({ snapshot, onNotify }: CustomersViewProps) {
     return (cfg.rewards || []).filter((r) => r.active).sort((a, b) => a.pointsRequired - b.pointsRequired);
   }, [snapshot.store.loyaltyConfig]);
 
-  // Enrich each customer with live orders & unpaid debts
+  // Enrich each customer with live orders, unpaid debts, and remote reviews
   const enrichedCustomers = useMemo(() => {
+    const reviewsByPhone = new Map<string, CustomerReview[]>();
+    for (const ro of remoteHistory) {
+      if (!ro.rating) continue;
+      const p = normalizePhone(ro.customerPhone || '');
+      if (p.length < 7) continue;
+      const arr = reviewsByPhone.get(p) || [];
+      arr.push({
+        orderId: ro.id,
+        orderCode: ro.orderCode,
+        rating: ro.rating,
+        feedback: ro.feedback,
+        createdAt: ro.ratedAt || ro.completedAt || ro.updatedAt,
+      });
+      reviewsByPhone.set(p, arr);
+    }
+
     return snapshot.customers.map((c) => {
       const cleanPhone = normalizePhone(c.phone || c.id);
       const matchedOrders = snapshot.orders
@@ -99,6 +138,17 @@ export function CustomersView({ snapshot, onNotify }: CustomersViewProps) {
 
       const latestOrderTs = matchedOrders[0] ? matchedOrders[0].paidAt || matchedOrders[0].createdAt : 0;
 
+      const remoteReviews = reviewsByPhone.get(cleanPhone) || [];
+      const mergedMap = new Map<string, CustomerReview>();
+      for (const r of c.recentReviews || []) mergedMap.set(r.orderId, r);
+      for (const r of remoteReviews) mergedMap.set(r.orderId, r);
+      const reviews = Array.from(mergedMap.values()).sort((a, b) => b.createdAt - a.createdAt);
+      const ratingCount = Math.max(c.ratingCount || 0, reviews.length);
+      const avgRating =
+        reviews.length > 0
+          ? Math.round((reviews.reduce((s, r) => s + r.rating, 0) / reviews.length) * 10) / 10
+          : c.avgRating || 0;
+
       return {
         customer: c,
         matchedOrders,
@@ -106,9 +156,12 @@ export function CustomersView({ snapshot, onNotify }: CustomersViewProps) {
         totalSpent: Math.max(c.totalSpent || 0, liveSpent),
         unpaidDebt,
         lastVisitAt: Math.max(c.lastVisitAt || 0, latestOrderTs),
+        reviews,
+        ratingCount,
+        avgRating,
       };
     });
-  }, [snapshot.customers, snapshot.orders, snapshot.debts]);
+  }, [snapshot.customers, snapshot.orders, snapshot.debts, remoteHistory]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -373,7 +426,7 @@ export function CustomersView({ snapshot, onNotify }: CustomersViewProps) {
                     return (
                       <tr key={c.id} className="hover:bg-slate-50/70 transition-colors">
                         <td className="py-3.5 px-4">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             {c.code && (
                               <span className="font-mono text-[10px] font-bold text-slate-400">
                                 {c.code}
@@ -386,6 +439,15 @@ export function CustomersView({ snapshot, onNotify }: CustomersViewProps) {
                             >
                               {c.name}
                             </button>
+                            {entry.ratingCount > 0 && (
+                              <span
+                                title={`${entry.ratingCount} lượt đánh giá`}
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200/80 text-amber-700 text-[10px] font-bold tabular-nums"
+                              >
+                                <Star className="w-2.5 h-2.5 fill-amber-400 text-amber-500" />
+                                {entry.avgRating}
+                              </span>
+                            )}
                           </div>
                           <p className="text-[11px] text-[#64748B] font-mono tabular-nums mt-0.5">
                             {c.phone}
@@ -484,6 +546,12 @@ export function CustomersView({ snapshot, onNotify }: CustomersViewProps) {
                         <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${gMeta.cls}`}>
                           {gMeta.label}
                         </span>
+                        {entry.ratingCount > 0 && (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-700 text-[10px] font-bold tabular-nums">
+                            <Star className="w-2.5 h-2.5 fill-amber-400 text-amber-500" />
+                            {entry.avgRating}
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs font-mono tabular-nums text-[#64748B] mt-0.5 flex items-center gap-1">
                         <Phone className="w-3 h-3 shrink-0" aria-hidden="true" />
@@ -760,6 +828,35 @@ export function CustomersView({ snapshot, onNotify }: CustomersViewProps) {
                 <div className="p-3 rounded-lg bg-blue-50/60 border border-blue-200/80 text-xs text-slate-700">
                   <strong className="text-[#0F172A]">Ghi chú: </strong>
                   {activeDetailEntry.customer.notes}
+                </div>
+              )}
+
+              {activeDetailEntry.reviews.length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-amber-700 flex items-center gap-1.5">
+                    <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-500" />
+                    Đánh giá từ khách hàng ({activeDetailEntry.avgRating}/5 · {activeDetailEntry.ratingCount} lượt)
+                  </h4>
+                  <div className="space-y-1.5">
+                    {activeDetailEntry.reviews.map((rev) => (
+                      <div
+                        key={rev.orderId}
+                        className="rounded-xl border border-amber-200/70 bg-amber-50/50 px-3 py-2 text-xs space-y-0.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-amber-900 inline-flex items-center gap-1">
+                            {rev.rating}/5 ⭐ · Đơn {rev.orderCode}
+                          </span>
+                          <span className="text-[10px] text-slate-500 tabular-nums">
+                            {formatDateTime(rev.createdAt)}
+                          </span>
+                        </div>
+                        {rev.feedback && (
+                          <p className="text-slate-700 italic">“{rev.feedback}”</p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 

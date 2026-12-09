@@ -107,7 +107,14 @@ test('mapFirebaseWritePermissionError translates raw permission-denied into clea
     'guest_menu',
     'ai-studio-dopipos-db'
   );
-  assert.match(guestErr.message, /thực đơn bàn/);
+  assert.match(guestErr.message, /thực đơn (bàn|công khai)/);
+
+  const pubOrdErr = mapFirebaseWritePermissionError(
+    new Error('permission-denied'),
+    'public_order',
+    'ai-studio-dopipos-db'
+  );
+  assert.match(pubOrdErr.message, /firestore\.rules/);
 
   const nonPerm = mapFirebaseWritePermissionError(new Error('Món đã hết hàng'), 'qr_order');
   assert.equal(nonPerm.message, 'Món đã hết hàng');

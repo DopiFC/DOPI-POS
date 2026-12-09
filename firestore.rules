@@ -185,7 +185,7 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/staff_lookup/$(data.staffCredentialHash)).data.active == true;
     }
 
-    function isValidFixedCost(data, storeId) {
+function isValidFixedCost(data, storeId) {
       return data.keys().hasAll(['id', 'storeId', 'monthKey', 'name', 'category', 'amount', 'updatedAt'])
         && data.id is string && isValidId(data.id)
         && data.storeId == storeId
@@ -194,6 +194,36 @@ service cloud.firestore {
         && data.category in ['rent', 'utilities', 'payroll', 'marketing', 'other']
         && data.amount is number && data.amount >= 0
         && data.updatedAt is number;
+    }
+
+    function isValidPublicOrderId(id) {
+      return id is string && id.size() >= 10 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPublicOrderCreate(data) {
+      return data.keys().hasAll([
+          'id', 'orderCode', 'storeId', 'storeName', 'fulfillment',
+          'customerName', 'customerPhone', 'paymentMethod', 'items',
+          'subtotal', 'shippingFee', 'discountAmount', 'totalAmount',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && isValidPublicOrderId(data.id)
+        && data.orderCode == data.id
+        && data.storeId is string && storeExists(data.storeId)
+        && data.fulfillment in ['delivery', 'pickup', 'table']
+        && data.status == 'pending'
+        && (!('active' in data) || data.active == true)
+        && (!('activeForStoreId' in data) || data.activeForStoreId == data.storeId)
+        && data.paymentMethod in ['cod', 'vietqr']
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 50
+        && data.subtotal is number && data.subtotal >= 0
+        && data.shippingFee is number && data.shippingFee >= 0
+        && data.discountAmount is number && data.discountAmount >= 0
+        && data.totalAmount is number && data.totalAmount >= 0
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120
+        && (data.fulfillment == 'table' || (data.customerPhone is string && data.customerPhone.matches('^0[35789][0-9]{8}$')))
+        && (data.fulfillment != 'delivery' || (data.customerAddress is string && data.customerAddress.size() >= 3 && data.customerAddress.size() <= 300))
+        && (!('ownerUid' in data) || data.ownerUid == get(/databases/$(database)/documents/stores/$(data.storeId)).data.ownerUid);
     }
 
     // Connectivity health-check document
@@ -419,6 +449,70 @@ service cloud.firestore {
           && isValidFixedCost(incoming(), storeId);
         allow delete: if isValidId(costId) && (isStoreOwner(storeId) || isSuperAdmin());
       }
+
+      // Operational Real-time Remote Ordering Queue for Store Owner & Staff (1-field index active==true)
+      match /remote_orders/{orderId} {
+        allow get: if isValidPublicOrderId(orderId) && storeExists(storeId);
+        allow list: if storeExists(storeId);
+        allow create: if isValidPublicOrderId(orderId)
+          && storeExists(storeId)
+          && incoming().id == orderId
+          && incoming().storeId == storeId
+          && isValidPublicOrderCreate(incoming());
+        allow update: if isValidPublicOrderId(orderId)
+          && storeExists(storeId)
+          && incoming().storeId == existing().storeId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && (
+            isStoreOwner(storeId)
+            || isSuperAdmin()
+            || isActiveStaffOfStore(storeId, incoming())
+            || (
+              existing().status == 'completed'
+              && !('rating' in existing())
+              && incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'feedback', 'ratedAt', 'updatedAt'])
+              && incoming().rating is number && incoming().rating >= 1 && incoming().rating <= 5
+              && (!('feedback' in incoming()) || (incoming().feedback is string && incoming().feedback.size() <= 400))
+            )
+          );
+        allow delete: if isValidPublicOrderId(orderId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+    }
+
+    // 7. Single-Document Public Menu Snapshot Cache (Public get only; NO global listing; Owner-only write)
+    match /public_menus/{storeId} {
+      allow get: if isValidId(storeId);
+      allow list: if false;
+      allow create, update, delete: if isValidId(storeId) && (isStoreOwner(storeId) || isSuperAdmin());
+    }
+
+    // 8. Isolated Public Customer Order Tracking (Guest get by exact unguessable orderId & create; NO guest list!)
+    match /public_orders/{orderId} {
+      allow get: if isValidPublicOrderId(orderId);
+      allow list: if isSuperAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isValidPublicOrderId(orderId)
+        && incoming().id == orderId
+        && isValidPublicOrderCreate(incoming());
+      allow update: if isValidPublicOrderId(orderId) && (
+        (
+          existing().status == 'completed'
+          && !('rating' in existing())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'feedback', 'ratedAt', 'updatedAt'])
+          && incoming().rating is number && incoming().rating >= 1 && incoming().rating <= 5
+          && (!('feedback' in incoming()) || (incoming().feedback is string && incoming().feedback.size() <= 400))
+        ) || (
+          incoming().storeId == existing().storeId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && (
+            isStoreOwner(existing().storeId)
+            || isSuperAdmin()
+            || isActiveStaffOfStore(existing().storeId, incoming())
+          )
+        )
+      );
+      allow delete: if isValidPublicOrderId(orderId) && isSuperAdmin();
     }
   }
 }

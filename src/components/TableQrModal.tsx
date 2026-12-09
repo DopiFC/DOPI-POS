@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Copy, Download, ExternalLink, QrCode, X } from 'lucide-react';
 import type { DiningTable, StoreProfile } from '../types/pos';
-import { buildTableQrUrl } from '../utils/posFeatureMath';
+import { buildTableOrderUrl } from '../utils/posFeatureMath';
 
 interface TableQrModalProps {
   store: StoreProfile;
@@ -18,7 +18,7 @@ export function TableQrModal({ store, table, onClose, onNotify }: TableQrModalPr
   const [qrFailed, setQrFailed] = useState(false);
 
   const storeIdentifier = store.storeCode || store.id;
-  const qrUrl = buildTableQrUrl(storeIdentifier, table.id);
+  const qrUrl = buildTableOrderUrl(storeIdentifier, table.id);
 
   useEffect(() => {
     let cancelled = false;

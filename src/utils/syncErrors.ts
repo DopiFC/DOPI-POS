@@ -1,10 +1,26 @@
-export type OptionalRuleCollection = 'qr_orders' | 'time_logs' | 'fixed_costs';
-export type FirebaseWriteContext = 'guest_menu' | 'qr_order' | 'time_log' | 'fixed_cost';
+export type OptionalRuleCollection =
+  | 'qr_orders'
+  | 'time_logs'
+  | 'fixed_costs'
+  | 'public_menus'
+  | 'remote_orders'
+  | 'public_orders';
+
+export type FirebaseWriteContext =
+  | 'guest_menu'
+  | 'qr_order'
+  | 'time_log'
+  | 'fixed_cost'
+  | 'public_menu'
+  | 'public_order';
 
 const OPTIONAL_COLLECTION_LABELS: Record<OptionalRuleCollection, string> = {
   qr_orders: 'Đơn QR tại bàn (qr_orders)',
   time_logs: 'Chấm công & Lương (time_logs)',
   fixed_costs: 'Chi phí cố định (fixed_costs)',
+  public_menus: 'Menu công khai (public_menus)',
+  remote_orders: 'Hàng đợi đơn đặt từ xa (remote_orders)',
+  public_orders: 'Đơn đặt từ xa (public_orders)',
 };
 
 export interface ParsedSyncError {
@@ -40,7 +56,14 @@ export function extractOptionalRuleCollection(path?: string | null): OptionalRul
   if (!path) return null;
   const segments = path.split('/').filter(Boolean);
   for (const seg of segments) {
-    if (seg === 'qr_orders' || seg === 'time_logs' || seg === 'fixed_costs') {
+    if (
+      seg === 'qr_orders' ||
+      seg === 'time_logs' ||
+      seg === 'fixed_costs' ||
+      seg === 'public_menus' ||
+      seg === 'remote_orders' ||
+      seg === 'public_orders'
+    ) {
       return seg;
     }
   }
@@ -119,12 +142,14 @@ export function mapFirebaseWritePermissionError(
 
   switch (context) {
     case 'guest_menu':
+    case 'public_menu':
       return new Error(
-        `Không thể đọc dữ liệu thực đơn bàn do thiếu quyền Firestore Rules${dbHint}. Vui lòng báo nhân viên kiểm tra mã QR hoặc cài đặt Firebase.`
+        `Không thể đọc thực đơn công khai từ Firebase${dbHint}. Chủ quán vui lòng Publish file firestore.rules mới trong Firebase Console.`
       );
     case 'qr_order':
+    case 'public_order':
       return new Error(
-        `Chưa bật quyền nhận đơn QR trên Firebase${dbHint}: Chủ quán cần Publish file firestore.rules mới trong Firebase Console -> Firestore Database -> Rules. Trong lúc chờ, quý khách vui lòng báo nhân viên gọi món giúp!`
+        `Chưa bật quyền gửi đơn QR / Đặt hàng từ xa trên Firebase${dbHint}: Chủ quán cần Publish file firestore.rules mới trong Firebase Console -> Firestore Database -> Rules. Trong lúc chờ, quý khách vui lòng báo nhân viên gọi món giúp!`
       );
     case 'time_log':
       return new Error(

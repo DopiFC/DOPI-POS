@@ -135,11 +135,12 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
   const [editingPromo, setEditingPromo] = useState<Promotion | null>(null);
   const [promoCode, setPromoCode] = useState('');
   const [promoName, setPromoName] = useState('');
-  const [promoType, setPromoType] = useState<'percent' | 'amount'>('percent');
+  const [promoType, setPromoType] = useState<'percent' | 'amount' | 'freeship'>('percent');
   const [promoValue, setPromoValue] = useState('10');
   const [promoMinOrder, setPromoMinOrder] = useState('0');
   const [promoStart, setPromoStart] = useState('');
   const [promoEnd, setPromoEnd] = useState('');
+  const [promoExpiresAt, setPromoExpiresAt] = useState('');
   const [promoActive, setPromoActive] = useState(true);
 
   // Topping modal + Ingredient recipe builder
@@ -611,6 +612,7 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
     setPromoMinOrder('0');
     setPromoStart('');
     setPromoEnd('');
+    setPromoExpiresAt('');
     setPromoActive(true);
     setPromoModalOpen(true);
   }
@@ -624,6 +626,7 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
     setPromoMinOrder(String(p.minOrderAmount || 0));
     setPromoStart(p.happyHourStart || '');
     setPromoEnd(p.happyHourEnd || '');
+    setPromoExpiresAt(p.expiresAt ? new Date(p.expiresAt).toISOString().slice(0, 10) : '');
     setPromoActive(p.active);
     setPromoModalOpen(true);
   }
@@ -635,11 +638,15 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
       onNotify('warning', 'Vui lòng nhập Mã khuyến mãi và Tên chương trình.');
       return;
     }
-    const val = Number(promoValue);
-    if (!Number.isFinite(val) || val <= 0) {
+    const val = promoType === 'freeship' ? 0 : Number(promoValue);
+    if (promoType !== 'freeship' && (!Number.isFinite(val) || val <= 0)) {
       onNotify('warning', 'Giá trị giảm phải lớn hơn 0.');
       return;
     }
+    const parsedExpiresAt = promoExpiresAt.trim()
+      ? new Date(`${promoExpiresAt.trim()}T23:59:59`).getTime()
+      : null;
+
     setBusy(true);
     try {
       await dopiBackend.savePromotion(snapshot.store.id, {
@@ -651,6 +658,7 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
         minOrderAmount: Math.max(0, Math.round(Number(promoMinOrder) || 0)),
         happyHourStart: promoStart.trim() || undefined,
         happyHourEnd: promoEnd.trim() || undefined,
+        expiresAt: parsedExpiresAt && Number.isFinite(parsedExpiresAt) ? parsedExpiresAt : null,
         active: promoActive,
         createdAt: editingPromo?.createdAt || Date.now(),
       });
@@ -1801,20 +1809,46 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {snapshot.promotions.map((p) => (
+                      {snapshot.promotions.map((p) => {
+                        const isExpired = typeof p.expiresAt === 'number' && p.expiresAt > 0 && p.expiresAt < Date.now();
+                        const discountLabel =
+                          p.discountType === 'freeship'
+                            ? 'Freeship'
+                            : p.discountType === 'percent'
+                              ? `-${p.discountValue}%`
+                              : `-${formatVnd(p.discountValue)}`;
+                        const expiryText =
+                          typeof p.expiresAt === 'number' && p.expiresAt > 0
+                            ? `HSD: ${new Date(p.expiresAt).toLocaleDateString('vi-VN')}`
+                            : null;
+                        return (
                         <tr key={p.id} className="hover:bg-slate-50/70 transition-colors">
                           <td className="py-3.5 px-4">
-                            <p className="font-mono font-bold text-[#2563EB]">{p.code}</p>
+                            <div className="flex items-center gap-1.5">
+                              <p className="font-mono font-bold text-[#2563EB]">{p.code}</p>
+                              {isExpired && (
+                                <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 text-[10px] font-bold">
+                                  Hết hạn
+                                </span>
+                              )}
+                            </div>
                             <p className="font-semibold text-[#0F172A]">{p.name}</p>
                           </td>
                           <td className="py-3.5 px-4 text-right font-mono font-bold tabular-nums text-[#0F172A]">
-                            {p.discountType === 'percent' ? `-${p.discountValue}%` : `-${formatVnd(p.discountValue)}`}
+                            {discountLabel}
                           </td>
                           <td className="py-3.5 px-4 text-right font-mono tabular-nums text-[#64748B]">
                             {p.minOrderAmount > 0 ? formatVnd(p.minOrderAmount) : 'Không giới hạn'}
                           </td>
                           <td className="py-3.5 px-4 font-mono tabular-nums text-slate-700">
-                            {p.happyHourStart && p.happyHourEnd ? `${p.happyHourStart} - ${p.happyHourEnd}` : 'Cả ngày'}
+                            <div>
+                              {p.happyHourStart && p.happyHourEnd ? `${p.happyHourStart} - ${p.happyHourEnd}` : 'Cả ngày'}
+                            </div>
+                            {expiryText && (
+                              <div className={`text-[11px] mt-0.5 ${isExpired ? 'text-rose-600 font-semibold' : 'text-slate-500'}`}>
+                                {expiryText}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3.5 px-4">
                             <button
@@ -1863,7 +1897,8 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
                             </div>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1871,25 +1906,41 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
 
               {/* Mobile Promos Smart Card List */}
               <div className="md:hidden space-y-2.5">
-                {snapshot.promotions.map((p) => (
+                {snapshot.promotions.map((p) => {
+                  const isExpired = typeof p.expiresAt === 'number' && p.expiresAt > 0 && p.expiresAt < Date.now();
+                  const discountLabel =
+                    p.discountType === 'freeship'
+                      ? 'Freeship'
+                      : p.discountType === 'percent'
+                        ? `-${p.discountValue}%`
+                        : `-${formatVnd(p.discountValue)}`;
+                  return (
                   <div
                     key={p.id}
                     className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] space-y-3"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span className="px-2 py-0.5 rounded-md bg-blue-50 text-[#2563EB] font-mono text-xs font-bold">
                             {p.code}
                           </span>
                           <span className="text-xs font-mono font-bold tabular-nums text-[#0F172A]">
-                            {p.discountType === 'percent' ? `-${p.discountValue}%` : `-${formatVnd(p.discountValue)}`}
+                            {discountLabel}
                           </span>
+                          {isExpired && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 text-[10px] font-bold">
+                              Hết hạn
+                            </span>
+                          )}
                         </div>
                         <p className="text-sm font-semibold text-[#0F172A] mt-1 truncate">{p.name}</p>
                         <p className="text-[11px] text-[#64748B] font-mono tabular-nums mt-0.5">
                           {p.happyHourStart && p.happyHourEnd ? `${p.happyHourStart} - ${p.happyHourEnd}` : 'Cả ngày'} ·{' '}
                           {p.minOrderAmount > 0 ? `Tối thiểu ${formatVnd(p.minOrderAmount)}` : 'Mọi đơn'}
+                          {typeof p.expiresAt === 'number' && p.expiresAt > 0
+                            ? ` · HSD ${new Date(p.expiresAt).toLocaleDateString('vi-VN')}`
+                            : ''}
                         </p>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
@@ -1938,7 +1989,8 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
                       </button>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </>
           )}
@@ -2614,24 +2666,36 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
                 <select
                   id="pr-type"
                   value={promoType}
-                  onChange={(e) => setPromoType(e.target.value as 'percent' | 'amount')}
+                  onChange={(e) => {
+                    const nextType = e.target.value as 'percent' | 'amount' | 'freeship';
+                    setPromoType(nextType);
+                    if (nextType === 'freeship') {
+                      setPromoValue('0');
+                    } else if (promoValue === '0') {
+                      setPromoValue(nextType === 'percent' ? '10' : '10000');
+                    }
+                  }}
                   className="w-full h-10 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
                 >
                   <option value="percent">Giảm theo %</option>
                   <option value="amount">Giảm tiền mặt (VNĐ)</option>
+                  <option value="freeship">Miễn phí giao hàng (Freeship)</option>
                 </select>
               </div>
               <div>
                 <label htmlFor="pr-val" className="block text-xs font-semibold text-slate-700 mb-1">
-                  Giá trị giảm ({promoType === 'percent' ? '%' : 'VNĐ'})
+                  {promoType === 'freeship'
+                    ? 'Hỗ trợ ship tối đa (0 = Free 100%)'
+                    : `Giá trị giảm (${promoType === 'percent' ? '%' : 'VNĐ'})`}
                 </label>
                 <input
                   id="pr-val"
                   type="number"
-                  min={1}
-                  value={promoValue}
+                  min={promoType === 'freeship' ? 0 : 1}
+                  value={promoType === 'freeship' ? '0' : promoValue}
+                  disabled={promoType === 'freeship'}
                   onChange={(e) => setPromoValue(e.target.value)}
-                  className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
+                  className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg disabled:bg-slate-100 disabled:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
                 />
               </div>
             </div>
@@ -2661,6 +2725,19 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
                   className="w-full h-10 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
                 />
               </div>
+            </div>
+
+            <div>
+              <label htmlFor="pr-expires" className="block text-xs font-semibold text-slate-700 mb-1">
+                Ngày hết hạn (để trống nếu không giới hạn)
+              </label>
+              <input
+                id="pr-expires"
+                type="date"
+                value={promoExpiresAt}
+                onChange={(e) => setPromoExpiresAt(e.target.value)}
+                className="w-full h-10 px-3 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
+              />
             </div>
 
             <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">

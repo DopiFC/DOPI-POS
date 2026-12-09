@@ -2,8 +2,11 @@ import { useMemo, useState, type FormEvent } from 'react';
 import {
   Check,
   CheckCircle2,
+  CheckSquare,
+  ChefHat,
   ClipboardPaste,
   Copy,
+  Link2,
   MapPin,
   MessageSquareText,
   Minus,
@@ -14,6 +17,9 @@ import {
   Receipt,
   Search,
   Sparkles,
+  Square,
+  Star,
+  Store,
   Trash2,
   Truck,
   X,
@@ -29,6 +35,8 @@ import type {
   OnlineDeliveryStatus,
   Order,
   OrderItem,
+  PublicOrder,
+  PublicOrderStatus,
   QuickReply,
   QuickReplyCategory,
   SalesChannel,
@@ -43,6 +51,8 @@ import {
   parseCustomerMessage,
   resolveMenuItemPriceForChannel,
 } from '../utils/posMath';
+import { computeChecklistProgress } from '../utils/posFeatureMath';
+import { RemoteOrderConfigModal } from './RemoteOrderConfigModal';
 import { ThermalReceiptModal } from './ThermalReceipt';
 
 interface OnlineOrdersViewProps {
@@ -125,6 +135,19 @@ export function OnlineOrdersView({
   // Invoice preview modal
   const [receiptData, setReceiptData] = useState<{ order: Order; items: OrderItem[] } | null>(null);
 
+  // Remote Link & Real-Time Public Orders Queue state
+  const [configOpen, setConfigOpen] = useState(false);
+  const [remoteBusyId, setRemoteBusyId] = useState<string | null>(null);
+  const [shipperModalOrder, setShipperModalOrder] = useState<PublicOrder | null>(null);
+  const [shipperNameInput, setShipperNameInput] = useState('');
+  const [shipperPhoneInput, setShipperPhoneInput] = useState('');
+  const [cancelModalOrder, setCancelModalOrder] = useState<PublicOrder | null>(null);
+  const [cancelReasonInput, setCancelReasonInput] = useState('');
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyOrders, setHistoryOrders] = useState<PublicOrder[]>([]);
+  const [historyLimit, setHistoryLimit] = useState(20);
+  const [historyLoading, setHistoryLoading] = useState(false);
+
   // Quick Replies state
   const [replyCatFilter, setReplyCatFilter] = useState<'all' | QuickReplyCategory>('all');
   const [copiedReplyId, setCopiedReplyId] = useState<string | null>(null);
@@ -133,6 +156,12 @@ export function OnlineOrdersView({
   const [replyTitle, setReplyTitle] = useState('');
   const [replyCat, setReplyCat] = useState<QuickReplyCategory>('greeting');
   const [replyContent, setReplyContent] = useState('');
+
+  const activeRemoteOrders = useMemo(() => {
+    return (snapshot.remoteOrders || [])
+      .filter((o) => o.fulfillment !== 'table')
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }, [snapshot.remoteOrders]);
 
   const onlineOrders = useMemo(() => {
     return snapshot.orders
@@ -353,6 +382,142 @@ export function OnlineOrdersView({
     }
   }
 
+  function openPublicOrderReceipt(ord: PublicOrder) {
+    const receiptOrder: Order = {
+      id: ord.posOrderId || ord.id,
+      orderCode: ord.orderCode,
+      tableId: ord.tableId || 'online_channel',
+      tableName: ord.fulfillment === 'pickup' ? 'Online · Tự đến lấy' : 'Online · Đặt từ xa',
+      channel: 'takeaway',
+      platformFeePercent: 0,
+      platformFeeAmount: 0,
+      status: ord.status === 'completed' ? 'paid' : 'waiting_payment',
+      subtotal: ord.subtotal,
+      discountType: 'amount',
+      discountValue: ord.discountAmount,
+      discountAmount: ord.discountAmount,
+      promotionCode: ord.voucherCode,
+      promotionName: ord.voucherName,
+      customerPhone: ord.customerPhone,
+      customerName: ord.customerName,
+      orderNote: ord.orderNote,
+      orderType: 'online',
+      delivery: {
+        onlineChannel: 'self_delivery',
+        carrier: 'Tự giao',
+        shippingFee: ord.shippingFee,
+        trackingCode: ord.orderCode,
+        address: ord.customerAddress || 'Khách tự đến lấy tại quán',
+        deliveryStatus: ord.status === 'completed' ? 'completed' : ord.status === 'delivering' ? 'shipping' : 'pending',
+        codAmount: ord.paymentMethod === 'cod' ? ord.totalAmount : 0,
+      },
+      vatPercent: 0,
+      vatAmount: 0,
+      totalAmount: ord.totalAmount,
+      totalCogs: 0,
+      paymentMethod: ord.paymentMethod === 'vietqr' ? 'transfer' : 'cash',
+      cashPaid: ord.paymentMethod === 'cod' ? ord.totalAmount : 0,
+      transferPaid: ord.paymentMethod === 'vietqr' ? ord.totalAmount : 0,
+      changeGiven: 0,
+      createdByName: ord.customerName,
+      paidByName: ord.processedBy || session.name,
+      createdAt: ord.createdAt,
+      paidAt: ord.completedAt || null,
+    };
+    const receiptItems: OrderItem[] = (ord.items || []).map((line) => ({
+      id: line.lineId,
+      orderId: receiptOrder.id,
+      tableId: receiptOrder.tableId,
+      tableName: receiptOrder.tableName,
+      menuItemId: line.menuItemId,
+      menuItemName: line.menuItemName,
+      unit: line.unit || (line.isDrink ? 'Ly' : 'Phần'),
+      quantity: line.quantity,
+      basePrice: line.basePrice,
+      unitPrice: line.unitPrice,
+      unitCogs: 0,
+      size: line.size,
+      sugar: line.sugar,
+      ice: line.ice,
+      toppings: line.toppings || [],
+      note: line.note || '',
+      status: 'active',
+      orderedByName: ord.customerName,
+      orderedByRole: 'order',
+      orderedAt: ord.createdAt,
+      updatedAt: ord.updatedAt,
+    }));
+    setReceiptData({ order: receiptOrder, items: receiptItems });
+  }
+
+  async function handleToggleRemoteCheck(ord: PublicOrder, lineId: string, nextChecked: boolean) {
+    try {
+      await dopiBackend.togglePublicOrderItemCheck(
+        snapshot.store.id,
+        ord.id,
+        lineId,
+        nextChecked,
+        session
+      );
+    } catch (err) {
+      onNotify('error', 'Không thể cập nhật checklist món', err instanceof Error ? err.message : undefined);
+    }
+  }
+
+  async function handleRemoteStatusStep(
+    ord: PublicOrder,
+    nextStatus: PublicOrderStatus,
+    meta?: { shipperName?: string; shipperPhone?: string; cancelReason?: string }
+  ) {
+    setRemoteBusyId(ord.id);
+    try {
+      await dopiBackend.transitionPublicOrderStatus(
+        snapshot.store.id,
+        ord.id,
+        nextStatus,
+        session,
+        meta
+      );
+      const label =
+        nextStatus === 'preparing'
+          ? 'Đã nhận đơn & Đang lên món'
+          : nextStatus === 'delivering'
+            ? ord.fulfillment === 'pickup'
+              ? 'Đã báo khách đến lấy món'
+              : 'Đang giao hàng (Đã báo khách!)'
+            : nextStatus === 'completed'
+              ? 'Hoàn thành & Ghi nhận doanh thu'
+              : 'Đã hủy đơn';
+      onNotify(
+        nextStatus === 'cancelled' ? 'warning' : 'success',
+        `Đơn ${ord.orderCode} → ${label}`,
+        nextStatus === 'completed'
+          ? 'Đã đồng bộ Sổ quỹ, Báo cáo, trừ kho & cộng điểm CRM.'
+          : undefined
+      );
+      if (historyOpen) {
+        void handleLoadRemoteHistory(historyLimit);
+      }
+    } catch (err) {
+      onNotify('error', 'Không thể chuyển trạng thái đơn', err instanceof Error ? err.message : undefined);
+    } finally {
+      setRemoteBusyId(null);
+    }
+  }
+
+  async function handleLoadRemoteHistory(limitCount = historyLimit) {
+    setHistoryLoading(true);
+    try {
+      const list = await dopiBackend.loadPublicOrderHistoryPage(snapshot.store.id, { limitCount });
+      setHistoryOrders(list);
+      setHistoryLimit(limitCount);
+    } catch (err) {
+      onNotify('error', 'Không thể tải lịch sử đơn khách', err instanceof Error ? err.message : undefined);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+
   // Quick Reply CRUD
   async function handleCopyReply(reply: QuickReply) {
     try {
@@ -456,14 +621,33 @@ export function OnlineOrdersView({
         </div>
 
         {subTab === 'orders' ? (
-          <button
-            type="button"
-            onClick={openCreateOrder}
-            className="h-10 px-4 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
-          >
-            <Plus className="w-4 h-4" aria-hidden="true" />
-            <span>Tạo đơn Online (Tách chat)</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setConfigOpen(true)}
+              className={`h-10 px-3.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
+                snapshot.store.deliverySettings?.onlineOpen === false
+                  ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                  : 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
+              }`}
+            >
+              <Link2 className="w-4 h-4" aria-hidden="true" />
+              <span>Link Đặt Hàng Từ Xa</span>
+              {snapshot.store.deliverySettings?.onlineOpen === false && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-200/80 text-[10px] font-bold">
+                  Tạm ngưng
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={openCreateOrder}
+              className="h-10 px-4 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              <span>Tạo đơn Online (Tách chat)</span>
+            </button>
+          </div>
         ) : (
           <button
             type="button"
@@ -479,6 +663,394 @@ export function OnlineOrdersView({
       {/* TAB 1: ONLINE ORDERS & DELIVERY */}
       {subTab === 'orders' && (
         <>
+          {/* Real-Time Orders From Customer Remote Link (#order) */}
+          <section className="rounded-2xl border border-blue-200/80 bg-gradient-to-br from-blue-50/50 via-white to-slate-50/40 p-3.5 sm:p-4 space-y-3 shadow-2xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
+                  <Truck className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-xs sm:text-sm font-bold text-[#0F172A]">
+                    Đơn Đặt Từ Link Khách (Real-time · {activeRemoteOrders.length} đang xử lý)
+                  </h3>
+                  <p className="text-[11px] text-[#64748B]">
+                    Tự động đồng bộ từ Link Đặt Hàng Từ Xa · Check-list lên món điện tử 1 chạm
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !historyOpen;
+                  setHistoryOpen(next);
+                  if (next && historyOrders.length === 0) {
+                    void handleLoadRemoteHistory(20);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+              >
+                {historyOpen ? 'Ẩn lịch sử đơn khách' : 'Lịch sử đơn đã hoàn thành'}
+              </button>
+            </div>
+
+            {activeRemoteOrders.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-200 bg-white/80 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                <span>Hiện chưa có đơn mới nào từ Link Khách đang chờ xử lý.</span>
+                <button
+                  type="button"
+                  onClick={() => setConfigOpen(true)}
+                  className="text-blue-600 font-bold hover:underline cursor-pointer"
+                >
+                  Lấy link / QR gửi khách ngay →
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                {activeRemoteOrders.map((ord) => {
+                  const isBusyCard = remoteBusyId === ord.id;
+                  const progress = computeChecklistProgress(ord.items || []);
+                  const statusChip =
+                    ord.status === 'pending'
+                      ? { label: 'Chờ quán xác nhận', cls: 'bg-amber-100 text-amber-800 border-amber-200' }
+                      : ord.status === 'preparing'
+                        ? { label: 'Đang lên món · Check-list', cls: 'bg-blue-100 text-blue-800 border-blue-200' }
+                        : { label: ord.fulfillment === 'pickup' ? 'Sẵn sàng · Chờ lấy' : 'Đang đi giao', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' };
+
+                  return (
+                    <div
+                      key={ord.id}
+                      className="rounded-xl bg-white border border-slate-200 p-3.5 sm:p-4 space-y-3 shadow-2xs"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-xs font-extrabold text-[#0F172A]">
+                              {ord.orderCode}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${statusChip.cls}`}
+                            >
+                              {statusChip.label}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10px] font-semibold inline-flex items-center gap-1">
+                              {ord.fulfillment === 'pickup' ? (
+                                <Store className="w-3 h-3" />
+                              ) : (
+                                <Truck className="w-3 h-3" />
+                              )}
+                              {ord.fulfillment === 'pickup' ? 'Tự đến lấy' : 'Giao tận nơi'}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px] font-bold">
+                              {ord.paymentMethod === 'vietqr' ? 'VietQR' : 'COD'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-1 tabular-nums">
+                            {formatDateTime(ord.createdAt)}
+                          </p>
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <p className="text-sm sm:text-base font-extrabold font-mono text-blue-600 tabular-nums">
+                            {formatVnd(ord.totalAmount)}
+                          </p>
+                          {ord.shippingFee > 0 && (
+                            <p className="text-[10px] text-slate-400 tabular-nums">
+                              Ship: {formatVnd(ord.shippingFee)}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Customer Info */}
+                      <div className="rounded-lg bg-slate-50 border border-slate-100 px-3 py-2 text-xs space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900">{ord.customerName}</span>
+                          {ord.customerPhone && (
+                            <a
+                              href={`tel:${ord.customerPhone}`}
+                              className="inline-flex items-center gap-1 text-blue-600 font-bold tabular-nums hover:underline"
+                            >
+                              <Phone className="w-3 h-3" />
+                              {ord.customerPhone}
+                            </a>
+                          )}
+                        </div>
+                        {ord.customerAddress && (
+                          <p className="text-[11px] text-slate-600 flex items-start gap-1">
+                            <MapPin className="w-3 h-3 mt-0.5 text-slate-400 shrink-0" />
+                            <span>{ord.customerAddress}</span>
+                          </p>
+                        )}
+                        {ord.voucherCode && (
+                          <p className="text-[11px] font-semibold text-emerald-700">
+                            Voucher: {ord.voucherCode}{' '}
+                            {ord.discountAmount > 0 ? `(-${formatVnd(ord.discountAmount)})` : '(Miễn phí ship)'}
+                          </p>
+                        )}
+                        {ord.orderNote && (
+                          <p className="text-[11px] font-semibold text-amber-700">
+                            Ghi chú khách: {ord.orderNote}
+                          </p>
+                        )}
+                        {ord.status === 'delivering' && (ord.shipperName || ord.shipperPhone) && (
+                          <p className="text-[11px] font-semibold text-blue-700">
+                            Shipper: {ord.shipperName || 'Nhân viên'}
+                            {ord.shipperPhone ? ` · ${ord.shipperPhone}` : ''}
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Electronic Prep Check-list */}
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-bold text-slate-700 flex items-center gap-1">
+                            <ChefHat className="w-3.5 h-3.5 text-blue-600" />
+                            Check-list lên món ({ord.items.length} dòng)
+                          </span>
+                          <span
+                            className={`font-bold tabular-nums ${
+                              progress.doneCount === progress.totalCount && progress.totalCount > 0
+                                ? 'text-emerald-600'
+                                : 'text-blue-600'
+                            }`}
+                          >
+                            Đã chuẩn bị {progress.doneCount}/{progress.totalCount} món
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-300 ${
+                              progress.doneCount === progress.totalCount && progress.totalCount > 0
+                                ? 'bg-emerald-500'
+                                : 'bg-blue-600'
+                            }`}
+                            style={{ width: `${progress.percent}%` }}
+                          />
+                        </div>
+
+                        <div className="space-y-1.5">
+                          {(ord.items || []).map((line) => {
+                            const isChecked = Boolean(line.checked);
+                            return (
+                              <button
+                                key={line.lineId}
+                                type="button"
+                                onClick={() => handleToggleRemoteCheck(ord, line.lineId, !isChecked)}
+                                className={`w-full text-left rounded-lg border px-2.5 py-2 flex items-start gap-2.5 transition cursor-pointer ${
+                                  isChecked
+                                    ? 'bg-emerald-50/70 border-emerald-200'
+                                    : 'bg-white border-slate-200 hover:border-blue-300'
+                                }`}
+                              >
+                                {isChecked ? (
+                                  <CheckSquare className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                                ) : (
+                                  <Square className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-baseline justify-between gap-2">
+                                    <span
+                                      className={`text-xs font-bold ${
+                                        isChecked ? 'line-through text-slate-500' : 'text-slate-900'
+                                      }`}
+                                    >
+                                      {line.quantity}x {line.menuItemName}
+                                    </span>
+                                    <span className="text-[11px] font-mono text-slate-500 tabular-nums shrink-0">
+                                      {formatVnd(line.lineTotal)}
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap gap-1 mt-1">
+                                    {line.isDrink && (
+                                      <>
+                                        <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-100 text-[10px] font-bold text-blue-800">
+                                          Size {line.size}
+                                        </span>
+                                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[10px] font-semibold text-slate-700">
+                                          Đường {line.sugar}
+                                        </span>
+                                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[10px] font-semibold text-slate-700">
+                                          Đá {line.ice}
+                                        </span>
+                                      </>
+                                    )}
+                                    {line.toppings?.map((tp) => (
+                                      <span
+                                        key={tp.id}
+                                        className="px-1.5 py-0.5 rounded bg-purple-50 border border-purple-100 text-[10px] font-bold text-purple-800"
+                                      >
+                                        +{tp.name}
+                                      </span>
+                                    ))}
+                                    {line.note && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-200 text-[10px] font-bold text-amber-900">
+                                        Lưu ý: {line.note}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* 1-Tap Sequential Actions */}
+                      <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-2">
+                        {ord.status === 'pending' && (
+                          <button
+                            type="button"
+                            disabled={isBusyCard}
+                            onClick={() => handleRemoteStatusStep(ord, 'preparing')}
+                            className="flex-1 min-w-[140px] h-9 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <ChefHat className="w-3.5 h-3.5" />
+                            Nhận đơn &amp; Lên món
+                          </button>
+                        )}
+
+                        {ord.status === 'preparing' && (
+                          <button
+                            type="button"
+                            disabled={isBusyCard}
+                            onClick={() => {
+                              if (ord.fulfillment === 'pickup') {
+                                void handleRemoteStatusStep(ord, 'delivering');
+                              } else {
+                                setShipperModalOrder(ord);
+                                setShipperNameInput('');
+                                setShipperPhoneInput('');
+                              }
+                            }}
+                            className="flex-1 min-w-[140px] h-9 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <Truck className="w-3.5 h-3.5" />
+                            {ord.fulfillment === 'pickup' ? 'Báo đã xong món' : 'Bắt đầu đi giao'}
+                          </button>
+                        )}
+
+                        {ord.status === 'delivering' && (
+                          <button
+                            type="button"
+                            disabled={isBusyCard}
+                            onClick={() => handleRemoteStatusStep(ord, 'completed')}
+                            className="flex-1 min-w-[140px] h-9 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            Hoàn thành &amp; Thu tiền
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => openPublicOrderReceipt(ord)}
+                          title="Xem hóa đơn Mẫu 2 / Tải ảnh PNG gửi khách"
+                          className="h-9 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Receipt className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Hóa đơn PNG</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isBusyCard}
+                          onClick={() => {
+                            setCancelModalOrder(ord);
+                            setCancelReasonInput('');
+                          }}
+                          className="h-9 px-2.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          Hủy
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Paginated Completed / Cancelled Remote Orders History */}
+            {historyOpen && (
+              <div className="pt-2 border-t border-slate-200/80 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800">
+                    Lịch sử đơn đã hoàn thành / hủy ({historyOrders.length})
+                  </span>
+                  <button
+                    type="button"
+                    disabled={historyLoading}
+                    onClick={() => handleLoadRemoteHistory(historyLimit + 20)}
+                    className="text-xs font-bold text-blue-600 hover:underline cursor-pointer"
+                  >
+                    {historyLoading ? 'Đang tải...' : 'Tải thêm'}
+                  </button>
+                </div>
+
+                {historyOrders.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-2">
+                    {historyLoading ? 'Đang tải lịch sử...' : 'Chưa có đơn hoàn thành/hủy nào.'}
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {historyOrders.map((h) => (
+                      <div
+                        key={h.id}
+                        className="rounded-xl bg-white border border-slate-200 p-3 flex items-start justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono font-bold text-slate-900">{h.orderCode}</span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                h.status === 'completed'
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : 'bg-rose-50 text-rose-700'
+                              }`}
+                            >
+                              {h.status === 'completed' ? 'Hoàn thành' : 'Đã hủy'}
+                            </span>
+                            {h.rating && (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-bold text-[10px]">
+                                <Star className="w-3 h-3 fill-amber-400 text-amber-500" />
+                                {h.rating}/5
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-slate-700 font-semibold truncate">
+                            {h.customerName} · {h.customerPhone}
+                          </p>
+                          {h.feedback && (
+                            <p className="text-[11px] italic text-slate-600">“{h.feedback}”</p>
+                          )}
+                          {h.cancelReason && h.status === 'cancelled' && (
+                            <p className="text-[11px] text-rose-600">Lý do: {h.cancelReason}</p>
+                          )}
+                          <p className="text-[10px] text-slate-400 tabular-nums">
+                            {formatDateTime(h.createdAt)}
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0 space-y-1.5">
+                          <p className="font-mono font-bold text-slate-900 tabular-nums">
+                            {formatVnd(h.totalAmount)}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => openPublicOrderReceipt(h)}
+                            className="px-2 py-1 rounded border border-slate-200 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                          >
+                            Hóa đơn PNG
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
           {/* 4 KPI cards */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
@@ -1295,6 +1867,192 @@ export function OnlineOrdersView({
           store={snapshot.store}
           onClose={() => setReceiptData(null)}
         />
+      )}
+
+      {configOpen && (
+        <RemoteOrderConfigModal
+          store={snapshot.store}
+          onClose={() => setConfigOpen(false)}
+          onNotify={(type, msg) => onNotify(type, msg)}
+        />
+      )}
+
+      {/* Popup nhập Shipper tùy chọn khi bấm [Bắt đầu đi giao] */}
+      {shipperModalOrder && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-slate-900/55 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Bắt đầu đi giao đơn {shipperModalOrder.orderCode}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Khách sẽ lập tức nhận thông báo + chuông báo trên màn hình theo dõi
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShipperModalOrder(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Tên người giao (không bắt buộc)
+                </label>
+                <input
+                  type="text"
+                  value={shipperNameInput}
+                  onChange={(e) => setShipperNameInput(e.target.value)}
+                  placeholder="VD: Anh Nam / Shipper Ahamove"
+                  className="w-full h-10 px-3 text-xs border border-slate-200 rounded-xl focus:outline-none focus:border-blue-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  SĐT liên hệ người giao (tùy chọn)
+                </label>
+                <input
+                  type="tel"
+                  value={shipperPhoneInput}
+                  onChange={(e) => setShipperPhoneInput(e.target.value)}
+                  placeholder="VD: 0909..."
+                  className="w-full h-10 px-3 text-xs border border-slate-200 rounded-xl tabular-nums focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={remoteBusyId === shipperModalOrder.id}
+                onClick={async () => {
+                  const target = shipperModalOrder;
+                  setShipperModalOrder(null);
+                  await handleRemoteStatusStep(target, 'delivering');
+                }}
+                className="px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Bỏ qua &amp; Giao ngay
+              </button>
+              <button
+                type="button"
+                disabled={remoteBusyId === shipperModalOrder.id}
+                onClick={async () => {
+                  const target = shipperModalOrder;
+                  const meta = {
+                    shipperName: shipperNameInput.trim() || undefined,
+                    shipperPhone: shipperPhoneInput.trim() || undefined,
+                  };
+                  setShipperModalOrder(null);
+                  await handleRemoteStatusStep(target, 'delivering', meta);
+                }}
+                className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Truck className="w-3.5 h-3.5" />
+                Xác nhận đi giao
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Popup chọn / nhập lý do Hủy đơn */}
+      {cancelModalOrder && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-slate-900/55 backdrop-blur-xs"
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!cancelReasonInput.trim()) {
+                onNotify('warning', 'Vui lòng chọn hoặc nhập lý do hủy đơn để hiển thị cho khách.');
+                return;
+              }
+              const target = cancelModalOrder;
+              const reason = cancelReasonInput.trim();
+              setCancelModalOrder(null);
+              await handleRemoteStatusStep(target, 'cancelled', { cancelReason: reason });
+            }}
+            className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-rose-800">
+                Hủy đơn {cancelModalOrder.orderCode}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setCancelModalOrder(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                'Quán đang quá tải',
+                'Tạm hết nguyên liệu / món',
+                'Ngoài phạm vi giao hàng',
+                'Không liên hệ được khách',
+                'Khách báo hủy nhầm đơn',
+              ].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setCancelReasonInput(preset)}
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border cursor-pointer ${
+                    cancelReasonInput === preset
+                      ? 'bg-rose-600 border-rose-600 text-white'
+                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Lý do hiển thị cho khách *
+              </label>
+              <input
+                type="text"
+                value={cancelReasonInput}
+                onChange={(e) => setCancelReasonInput(e.target.value)}
+                placeholder="Nhập lý do hủy đơn..."
+                className="w-full h-10 px-3 text-xs border border-slate-200 rounded-xl focus:outline-none focus:border-rose-500"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setCancelModalOrder(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700"
+              >
+                Đóng
+              </button>
+              <button
+                type="submit"
+                disabled={remoteBusyId === cancelModalOrder.id}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Xác nhận hủy đơn
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );
