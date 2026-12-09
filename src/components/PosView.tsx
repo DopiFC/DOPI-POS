@@ -4,6 +4,7 @@ import {
   ArrowRightLeft,
   Award,
   Banknote,
+  BellRing,
   BookOpen,
   Check,
   Clock,
@@ -18,6 +19,8 @@ import {
   Receipt,
   Search,
   ShoppingBag,
+  Split,
+  Star,
   Tag,
   Trash2,
   UtensilsCrossed,
@@ -40,6 +43,7 @@ import type {
   OrderItem,
   PaymentMethod,
   Promotion,
+  QrOrder,
   SalesChannel,
   SelectedTopping,
   StoreSnapshot,
@@ -68,6 +72,8 @@ import {
   summarizeTableLiveItems,
   type LiveTablePreviewItem,
 } from '../utils/posMath';
+import { SplitBillModal } from './SplitBillModal';
+import { TableQrModal } from './TableQrModal';
 import { ThermalReceiptModal } from './ThermalReceipt';
 
 interface PosViewProps {
@@ -156,6 +162,9 @@ export function PosView({
   const [debtNote, setDebtNote] = useState<string>('');
   const [qrImgError, setQrImgError] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [qrModalTable, setQrModalTable] = useState<DiningTable | null>(null);
+  const [splitBillOpen, setSplitBillOpen] = useState(false);
+  const [qrBusyId, setQrBusyId] = useState<string | null>(null);
 
   useEffect(() => {
     const t = window.setInterval(() => setNowTick(Date.now()), 30000);
@@ -164,6 +173,30 @@ export function PosView({
 
   const isOwner = session.role === 'owner' || session.role === 'super_admin';
   const canCheckout = isOwner || session.role === 'cashier';
+
+  const pendingQrOrders = useMemo(
+    () =>
+      (snapshot.qrOrders || [])
+        .filter((q) => q.status === 'pending')
+        .slice()
+        .sort((a, b) => a.createdAt - b.createdAt),
+    [snapshot.qrOrders]
+  );
+
+  const pendingQrByTable = useMemo(() => {
+    const map = new Map<string, QrOrder[]>();
+    for (const q of pendingQrOrders) {
+      const list = map.get(q.tableId) || [];
+      list.push(q);
+      map.set(q.tableId, list);
+    }
+    return map;
+  }, [pendingQrOrders]);
+
+  const pinnedMenuItems = useMemo(
+    () => snapshot.menuItems.filter((m) => m.isPinned && m.available),
+    [snapshot.menuItems]
+  );
 
   const channelCommissions = useMemo(
     () => resolveChannelCommissions(snapshot.store.channelCommissions),
@@ -475,6 +508,80 @@ export function PosView({
       onNotify('error', 'Không thể gửi Order', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleQuickAddPinnedItem(item: MenuItem) {
+    if (!selectedTable || !item.available || busy) return;
+    setBusy(true);
+    try {
+      const activeCh = activeOrder?.channel || draftChannel;
+      const baseChannelPrice = resolveMenuItemPriceForChannel(item, activeCh);
+      const unitPrice = computeItemUnitPrice(baseChannelPrice, 'M', item.isDrink, []);
+      const { cogs } = computeRecipeCogs(item, snapshot.ingredients, snapshot.menuItems);
+
+      await dopiBackend.addOrderItem(snapshot.store.id, {
+        tableId: selectedTable.id,
+        channel: activeCh,
+        menuItem: item,
+        quantity: 1,
+        size: 'M',
+        sugar: item.isDrink ? '100%' : '',
+        ice: item.isDrink ? 'Bình thường' : '',
+        toppings: [],
+        note: '',
+        unitPrice,
+        unitCogs: cogs,
+        actor: session,
+      });
+
+      onNotify(
+        'order',
+        `Đã thêm nhanh 1x ${item.name} - ${selectedTable.name}`,
+        'Đồng bộ tức thì từ dải ⭐ Món bán chạy.'
+      );
+    } catch (err) {
+      onNotify('error', 'Không thể thêm nhanh món', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleApproveQrOrder(qr: QrOrder) {
+    if (qrBusyId) return;
+    setQrBusyId(qr.id);
+    try {
+      const res = await dopiBackend.approveQrOrder(snapshot.store.id, qr.id, session);
+      onNotify(
+        'success',
+        `Đã duyệt ${res.itemCount} món QR vào ${res.tableName}`,
+        `Đã gộp vào đơn ${res.order.orderCode} và cập nhật sơ đồ bàn.`
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        'Không thể duyệt yêu cầu QR',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setQrBusyId(null);
+    }
+  }
+
+  async function handleRejectQrOrder(qr: QrOrder) {
+    if (qrBusyId) return;
+    setQrBusyId(qr.id);
+    try {
+      await dopiBackend.rejectQrOrder(snapshot.store.id, qr.id, session);
+      onNotify('info', `Đã hủy yêu cầu QR tại ${qr.tableName}`);
+    } catch (err) {
+      onNotify(
+        'error',
+        'Không thể hủy yêu cầu QR',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setQrBusyId(null);
     }
   }
 
@@ -995,10 +1102,81 @@ export function PosView({
           </div>
         </div>
 
+        {/* Hàng đợi Khách quét QR gọi món chờ duyệt */}
+        {pendingQrOrders.length > 0 && (
+          <div className="rounded-xl border-2 border-amber-300 bg-amber-50/90 p-3.5 space-y-2.5 shadow-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-amber-900">
+                <BellRing className="w-4 h-4 text-amber-600 animate-bounce shrink-0" />
+                <span className="text-xs sm:text-sm font-bold">
+                  Có {pendingQrOrders.length} yêu cầu gọi món từ QR để bàn đang chờ duyệt!
+                </span>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {pendingQrOrders.map((qr) => {
+                const qtySum = qr.items.reduce((s, it) => s + it.quantity, 0);
+                const isProcessing = qrBusyId === qr.id;
+                return (
+                  <div
+                    key={qr.id}
+                    className="rounded-xl bg-white border border-amber-200 p-3 space-y-2 shadow-2xs"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 text-xs font-extrabold">
+                            {qr.tableName}
+                          </span>
+                          <span className="text-[11px] text-slate-500 tabular-nums">
+                            {formatTimeShort(qr.createdAt)} · {qtySum} món
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-700 mt-1 line-clamp-2">
+                          {qr.items.map((it) => `${it.quantity}x ${it.menuItemName}`).join(', ')}
+                        </p>
+                        {qr.guestNote && (
+                          <p className="text-[11px] text-amber-700 mt-0.5 italic">
+                            Ghi chú khách: {qr.guestNote}
+                          </p>
+                        )}
+                      </div>
+                      <span className="text-sm font-extrabold font-mono text-[#0F172A] tabular-nums shrink-0">
+                        {formatVnd(qr.estimatedTotal)}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={isProcessing}
+                        onClick={() => handleApproveQrOrder(qr)}
+                        className="flex-1 h-8 px-3 rounded-lg bg-[#059669] hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>{isProcessing ? 'Đang duyệt...' : 'Duyệt vào bàn'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isProcessing}
+                        onClick={() => handleRejectQrOrder(qr)}
+                        className="h-8 px-3 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 text-xs font-semibold inline-flex items-center justify-center gap-1"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        <span>Từ chối / Hủy</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Mẫu 3 — Visual Live Cards Grid (1-col spacious on mobile, 2-col tablet, 3-col desktop, 4-col wide) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3.5 items-start">
           {filteredTables.map((table) => {
             const summary = tableSummaryMap.get(table.id);
+            const tablePendingQrs = pendingQrByTable.get(table.id) || [];
             const isServing = table.status === 'serving';
             const isWaiting = table.status === 'waiting_payment';
             const isActiveCard = Boolean(summary && (isServing || isWaiting));
@@ -1007,7 +1185,9 @@ export function PosView({
               const accentBg = isWaiting ? 'bg-[#E11D48]' : 'bg-[#2563EB]';
               const borderClass = isWaiting
                 ? 'border-[#E11D48] shadow-[0_2px_10px_rgba(225,29,72,0.10)]'
-                : 'border-[#2563EB] shadow-[0_2px_10px_rgba(37,99,235,0.10)]';
+                : tablePendingQrs.length > 0
+                  ? 'border-amber-400 shadow-[0_2px_10px_rgba(245,158,11,0.16)]'
+                  : 'border-[#2563EB] shadow-[0_2px_10px_rgba(37,99,235,0.10)]';
               const badgeClass = isWaiting
                 ? 'bg-[#FFF1F2] text-[#E11D48] border border-rose-200/80'
                 : 'bg-blue-50 text-[#2563EB] border border-blue-200/80';
@@ -1063,6 +1243,37 @@ export function PosView({
                       </div>
                     </button>
 
+                    {/* Pending QR Alert inside Table Card */}
+                    {tablePendingQrs.length > 0 && (
+                      <div className="rounded-lg bg-amber-50 border border-amber-200 p-2 space-y-1.5">
+                        <p className="text-[11px] font-bold text-amber-900 flex items-center gap-1">
+                          <BellRing className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                          <span>
+                            Khách gọi QR ({tablePendingQrs[0].items.reduce((s, x) => s + x.quantity, 0)} món ·{' '}
+                            {formatVnd(tablePendingQrs[0].estimatedTotal)})
+                          </span>
+                        </p>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={qrBusyId === tablePendingQrs[0].id}
+                            onClick={() => handleApproveQrOrder(tablePendingQrs[0])}
+                            className="flex-1 h-7 rounded-md bg-[#059669] hover:bg-emerald-700 text-white text-[11px] font-bold"
+                          >
+                            Duyệt vào bàn
+                          </button>
+                          <button
+                            type="button"
+                            disabled={qrBusyId === tablePendingQrs[0].id}
+                            onClick={() => handleRejectQrOrder(tablePendingQrs[0])}
+                            className="h-7 px-2 rounded-md border border-rose-200 bg-white text-rose-700 text-[11px] font-semibold"
+                          >
+                            Hủy
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     {/* Card Body: Live Order Preview (2–3 items at a glance) */}
                     <button
                       type="button"
@@ -1109,15 +1320,15 @@ export function PosView({
                       )}
                     </button>
 
-                    {/* Card Footer: 1-Tap Side-by-Side Actions */}
-                    <div className="grid grid-cols-2 gap-2 pt-0.5">
+                    {/* Card Footer: 1-Tap Side-by-Side Actions + QR */}
+                    <div className="flex items-center gap-1.5 pt-0.5">
                       <button
                         type="button"
                         onClick={() => {
                           setSelectedTableId(table.id);
                           setMobilePane('menu');
                         }}
-                        className="h-9 px-2.5 rounded-lg border border-blue-200 bg-blue-50/75 hover:bg-blue-100/80 text-[#2563EB] text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
+                        className="flex-1 h-9 px-2.5 rounded-lg border border-blue-200 bg-blue-50/75 hover:bg-blue-100/80 text-[#2563EB] text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
                       >
                         <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                         <span>Gọi thêm</span>
@@ -1127,7 +1338,7 @@ export function PosView({
                         <button
                           type="button"
                           onClick={() => handleQuickCheckoutFromFloor(table)}
-                          className="h-9 px-2.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                          className="flex-1 h-9 px-2.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
                         >
                           <Receipt className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                           <span>Thu tiền</span>
@@ -1139,10 +1350,23 @@ export function PosView({
                             setSelectedTableId(table.id);
                             setMobilePane('ticket');
                           }}
-                          className="h-9 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                          className="flex-1 h-9 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
                         >
                           <Receipt className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                           <span>Xem phiếu</span>
+                        </button>
+                      )}
+
+                      {isOwner && (
+                        <button
+                          type="button"
+                          onClick={() => setQrModalTable(table)}
+                          title={`Mã QR ${table.name}`}
+                          aria-label={`Mã QR ${table.name}`}
+                          className="h-9 px-2.5 rounded-lg border border-blue-200 bg-white hover:bg-blue-50 text-[#2563EB] text-xs font-semibold flex items-center justify-center gap-1 shrink-0"
+                        >
+                          <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span className="hidden xl:inline">Mã QR</span>
                         </button>
                       )}
                     </div>
@@ -1155,7 +1379,11 @@ export function PosView({
             return (
               <div
                 key={table.id}
-                className="rounded-xl border border-[#E2E8F0] bg-white hover:border-slate-300 p-3.5 flex flex-col justify-between gap-3.5 transition-all shadow-[0_1px_2px_rgba(15,23,42,0.03)] min-w-0"
+                className={`rounded-xl border bg-white p-3.5 flex flex-col justify-between gap-3.5 transition-all shadow-[0_1px_2px_rgba(15,23,42,0.03)] min-w-0 ${
+                  tablePendingQrs.length > 0
+                    ? 'border-amber-400 shadow-[0_2px_10px_rgba(245,158,11,0.14)]'
+                    : 'border-[#E2E8F0] hover:border-slate-300'
+                }`}
               >
                 <div className="flex items-start justify-between gap-2 min-w-0">
                   <div className="min-w-0">
@@ -1164,11 +1392,55 @@ export function PosView({
                       {table.zone} · {table.seats} ghế
                     </p>
                   </div>
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[11px] font-semibold whitespace-nowrap shrink-0">
-                    <span className="w-1.5 h-1.5 rounded-full bg-slate-400" aria-hidden="true" />
-                    Trống
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {isOwner && (
+                      <button
+                        type="button"
+                        aria-label={`Mã QR ${table.name}`}
+                        title={`Mã QR ${table.name}`}
+                        onClick={() => setQrModalTable(table)}
+                        className="px-2 py-0.5 rounded-md border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#2563EB] text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                      >
+                        <QrCode className="w-3 h-3" aria-hidden="true" />
+                        <span>Mã QR</span>
+                      </button>
+                    )}
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[11px] font-semibold whitespace-nowrap shrink-0">
+                      <span className="w-1.5 h-1.5 rounded-full bg-slate-400" aria-hidden="true" />
+                      Trống
+                    </span>
+                  </div>
                 </div>
+
+                {tablePendingQrs.length > 0 && (
+                  <div className="rounded-lg bg-amber-50 border border-amber-200 p-2 space-y-1.5">
+                    <p className="text-[11px] font-bold text-amber-900 flex items-center gap-1">
+                      <BellRing className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <span>
+                        Khách quét QR gọi {tablePendingQrs[0].items.reduce((s, x) => s + x.quantity, 0)} món (
+                        {formatVnd(tablePendingQrs[0].estimatedTotal)})
+                      </span>
+                    </p>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={qrBusyId === tablePendingQrs[0].id}
+                        onClick={() => handleApproveQrOrder(tablePendingQrs[0])}
+                        className="flex-1 h-7 rounded-md bg-[#059669] hover:bg-emerald-700 text-white text-[11px] font-bold"
+                      >
+                        Duyệt vào bàn
+                      </button>
+                      <button
+                        type="button"
+                        disabled={qrBusyId === tablePendingQrs[0].id}
+                        onClick={() => handleRejectQrOrder(tablePendingQrs[0])}
+                        className="h-7 px-2 rounded-md border border-rose-200 bg-white text-rose-700 text-[11px] font-semibold"
+                      >
+                        Hủy
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex items-center gap-1.5 pt-2 border-t border-slate-100 min-w-0">
                   <button
@@ -1224,6 +1496,15 @@ export function PosView({
               setEditingTable(null);
             }}
             busy={busy}
+          />
+        )}
+
+        {qrModalTable && (
+          <TableQrModal
+            store={snapshot.store}
+            table={qrModalTable}
+            onClose={() => setQrModalTable(null)}
+            onNotify={(type, msg) => onNotify(type, msg)}
           />
         )}
 
@@ -1455,7 +1736,20 @@ export function PosView({
         </div>
 
         {canCheckout ? (
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
+            {activeOrder && ticketTotals.activeItemCount >= 2 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobilePane('menu');
+                  setSplitBillOpen(true);
+                }}
+                className="h-11 px-3 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#2563EB] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+              >
+                <Split className="w-4 h-4" aria-hidden="true" />
+                <span>Tách đơn</span>
+              </button>
+            )}
             <button
               type="button"
               disabled={activeValidItems.length === 0}
@@ -1472,7 +1766,7 @@ export function PosView({
                 setMobilePane('menu');
                 openCheckout();
               }}
-              className="flex-1 h-11 rounded-lg bg-[#0F172A] hover:bg-slate-800 disabled:bg-slate-300 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+              className="flex-1 min-w-[140px] h-11 rounded-lg bg-[#0F172A] hover:bg-slate-800 disabled:bg-slate-300 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
             >
               <Receipt className="w-4 h-4" aria-hidden="true" />
               <span>Thanh toán &amp; In bill</span>
@@ -1547,10 +1841,81 @@ export function PosView({
         )}
       </div>
 
+      {/* Selected Table Pending QR Notice */}
+      {(pendingQrByTable.get(selectedTable.id) || []).length > 0 && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="min-w-0">
+            <p className="text-xs font-bold text-amber-900 flex items-center gap-1.5">
+              <BellRing className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                Khách tại {selectedTable.name} vừa gửi gọi món QR:{' '}
+                {(pendingQrByTable.get(selectedTable.id) || [])[0].items
+                  .map((it) => `${it.quantity}x ${it.menuItemName}`)
+                  .join(', ')}
+              </span>
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={qrBusyId === (pendingQrByTable.get(selectedTable.id) || [])[0].id}
+              onClick={() =>
+                handleApproveQrOrder((pendingQrByTable.get(selectedTable.id) || [])[0])
+              }
+              className="h-8 px-3 rounded-lg bg-[#059669] hover:bg-emerald-700 text-white text-xs font-bold"
+            >
+              Duyệt vào bàn
+            </button>
+            <button
+              type="button"
+              disabled={qrBusyId === (pendingQrByTable.get(selectedTable.id) || [])[0].id}
+              onClick={() =>
+                handleRejectQrOrder((pendingQrByTable.get(selectedTable.id) || [])[0])
+              }
+              className="h-8 px-3 rounded-lg border border-rose-200 bg-white text-rose-700 text-xs font-semibold"
+            >
+              Từ chối / Hủy
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main 2-Column POS Split (Desktop) / Full Menu + Floating Cart Sheet (Mobile) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* LEFT: Menu Grid (7 cols desktop, full width mobile) */}
         <div className="lg:col-span-7 space-y-3 min-w-0">
+          {/* ⭐ Món bán chạy (1-Tap Quick-Add) */}
+          {pinnedMenuItems.length > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-2.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-900">
+                  <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-400 shrink-0" />
+                  <span>Món bán chạy (chạm 1 lần thêm ngay)</span>
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                {pinnedMenuItems.map((pm) => {
+                  const pPrice = resolveMenuItemPriceForChannel(pm, currentChannel);
+                  return (
+                    <button
+                      key={pm.id}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleQuickAddPinnedItem(pm)}
+                      className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white hover:bg-amber-100/70 active:scale-[0.98] px-2.5 py-1.5 text-xs font-semibold text-slate-900 shadow-2xs transition-all"
+                    >
+                      <Plus className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <span className="max-w-[140px] truncate">{pm.name}</span>
+                      <span className="font-mono text-[11px] font-bold text-blue-600 tabular-nums">
+                        {formatVnd(pPrice)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
             <input
@@ -2785,6 +3150,31 @@ export function PosView({
             </div>
           </form>
         </div>
+      )}
+
+      {splitBillOpen && selectedTable && activeOrder && (
+        <SplitBillModal
+          store={snapshot.store}
+          table={selectedTable}
+          order={activeOrder}
+          activeItems={activeValidItems}
+          actor={session}
+          onClose={() => setSplitBillOpen(false)}
+          onCompleted={(splitOrder, splitItems) => {
+            setSplitBillOpen(false);
+            setReceiptData({
+              order: splitOrder,
+              items: splitItems,
+              isProforma: false,
+            });
+            onNotify(
+              'success',
+              `Đã tách đơn ${splitOrder.orderCode} (${formatVnd(splitOrder.totalAmount)})`,
+              `Các món còn lại vẫn được giữ nguyên trên ${selectedTable.name}.`
+            );
+          }}
+          onNotify={(type, msg) => onNotify(type, msg)}
+        />
       )}
 
       {receiptData && (

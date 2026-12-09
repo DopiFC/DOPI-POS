@@ -28,6 +28,7 @@ import { CashShiftView } from './components/CashShiftView';
 import { CustomersView } from './components/CustomersView';
 import { DebtsView } from './components/DebtsView';
 import { EmailVerificationGate } from './components/EmailVerificationGate';
+import { GuestMenuView } from './components/GuestMenuView';
 import { InventoryView } from './components/InventoryView';
 import { MenuManageView } from './components/MenuManageView';
 import { NotificationBell } from './components/NotificationBell';
@@ -35,6 +36,7 @@ import { OnlineOrdersView } from './components/OnlineOrdersView';
 import { PosView } from './components/PosView';
 import { ReportsAuditView } from './components/ReportsAuditView';
 import { SettingsView } from './components/SettingsView';
+import { StaffAttendancePill } from './components/StaffAttendancePill';
 import { StaffManageView } from './components/StaffManageView';
 import { ToastContainer } from './components/ToastContainer';
 import { UpgradeModal } from './components/UpgradeModal';
@@ -47,6 +49,7 @@ import {
   ZALO_BUY_KEY_URL,
   type OrderAlertNotification,
 } from './utils/notifications';
+import { parseGuestQrHash } from './utils/posFeatureMath';
 import { computeStoreLicenseState, formatCompactLicenseRemaining, formatCountdown, generateId } from './utils/posMath';
 import { playChime } from './utils/sound';
 
@@ -303,6 +306,9 @@ const MobileLicenseBanner = memo(function MobileLicenseBanner({
 });
 
 function AppInner() {
+  const [guestRoute, setGuestRoute] = useState<{ store: string; table: string } | null>(() =>
+    typeof window !== 'undefined' ? parseGuestQrHash(window.location.hash) : null
+  );
   const [booting, setBooting] = useState(true);
   const [session, setSession] = useState<AuthSession | null>(null);
   const [snapshot, setSnapshot] = useState<StoreSnapshot | null>(null);
@@ -319,10 +325,17 @@ function AppInner() {
   const [adminInitialSection, setAdminInitialSection] = useState<'keys' | 'announcements'>('keys');
 
   const seenItemIdsRef = useRef<Set<string>>(new Set());
+  const seenQrOrderIdsRef = useRef<Set<string>>(new Set());
   const orderAlertsRef = useRef<OrderAlertNotification[]>([]);
   const firstSnapshotRef = useRef(true);
   const seenAnnouncementIdsRef = useRef<Set<string>>(new Set());
   const firstAnnouncementsRef = useRef(true);
+
+  useEffect(() => {
+    const syncGuestHash = () => setGuestRoute(parseGuestQrHash(window.location.hash));
+    window.addEventListener('hashchange', syncGuestHash);
+    return () => window.removeEventListener('hashchange', syncGuestHash);
+  }, []);
 
   const pushToast = useCallback(
     (kind: ToastKind, title: string, description?: string, orderId?: string) => {
@@ -432,6 +445,7 @@ function AppInner() {
 
     firstSnapshotRef.current = true;
     seenItemIdsRef.current = readStoredSeenIds(session.storeId);
+    seenQrOrderIdsRef.current = new Set();
     const persistedAlerts = readStoredAlerts(session.storeId);
     orderAlertsRef.current = persistedAlerts;
     setOrderAlerts(persistedAlerts);
@@ -471,13 +485,31 @@ function AppInner() {
           );
         }
 
+        // Real-time QR self-order notification + chime
+        const pendingQrs = (nextSnap.qrOrders || []).filter((q) => q.status === 'pending');
+        if (!firstSnapshotRef.current) {
+          for (const q of pendingQrs) {
+            if (!seenQrOrderIdsRef.current.has(q.id)) {
+              const unitCount = q.items.reduce((s, it) => s + it.quantity, 0);
+              pushToast(
+                'order',
+                `🔔 ${q.tableName} vừa quét QR gọi ${unitCount} món — Chờ duyệt`,
+                `Ước tính ${q.estimatedTotal.toLocaleString('vi-VN')}đ · Bấm Duyệt ngay trên Sơ đồ bàn.`,
+                q.id
+              );
+            }
+          }
+        }
+        pendingQrs.forEach((q) => seenQrOrderIdsRef.current.add(q.id));
+
         firstSnapshotRef.current = false;
         setSnapshot(nextSnap);
       },
       (err) => {
         pushToast('error', 'Lỗi đồng bộ dữ liệu', formatSyncErrorMessage(err.message));
       },
-      session.role
+      session.role,
+      session.uid
     );
 
     return unsub;
@@ -614,6 +646,10 @@ function AppInner() {
     setSnapshot(null);
     window.location.hash = '';
   }, []);
+
+  if (guestRoute) {
+    return <GuestMenuView storeIdentifier={guestRoute.store} tableId={guestRoute.table} />;
+  }
 
   if (booting) {
     return (
@@ -894,6 +930,13 @@ function AppInner() {
                 </button>
               )}
 
+              {/* Staff 1-tap Check-in / Check-out timer pill */}
+              <StaffAttendancePill
+                session={session}
+                timeLogs={snapshot.timeLogs || []}
+                onNotify={(type, msg) => pushToast(type, msg)}
+              />
+
               {/* Notification Bell positioned directly to the RIGHT of Key CTA (Desktop + Mobile) */}
               <NotificationBell
                 orderAlerts={orderAlerts}
@@ -975,11 +1018,11 @@ function AppInner() {
           )}
 
           {activeTab === 'staff' && allowedTabs.includes('staff') && (
-            <StaffManageView snapshot={snapshot} onNotify={pushToast} />
+            <StaffManageView snapshot={snapshot} session={session} onNotify={pushToast} />
           )}
 
           {activeTab === 'reports' && allowedTabs.includes('reports') && (
-            <ReportsAuditView snapshot={snapshot} />
+            <ReportsAuditView snapshot={snapshot} onNotify={pushToast} />
           )}
 
           {activeTab === 'settings' && allowedTabs.includes('settings') && (

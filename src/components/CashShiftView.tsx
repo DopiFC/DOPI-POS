@@ -3,6 +3,7 @@ import { ArrowDownLeft, ArrowUpRight, Calculator, CheckCircle2, LockKeyhole, Wal
 import { dopiBackend } from '../services/backend';
 import type { AuthSession, StoreSnapshot } from '../types/pos';
 import { computeShiftSummary, formatDateTime, formatVnd } from '../utils/posMath';
+import { FixedCostsCard } from './FixedCostsCard';
 
 interface CashShiftViewProps {
   snapshot: StoreSnapshot;
@@ -490,6 +491,13 @@ export function CashShiftView({ snapshot, session, onNotify }: CashShiftViewProp
           </>
         )}
       </div>
+
+      {(session.role === 'owner' || session.role === 'super_admin') && (
+        <FixedCostsCard
+          snapshot={snapshot}
+          onNotify={(type, msg) => onNotify(type, msg)}
+        />
+      )}
     </div>
   );
 }

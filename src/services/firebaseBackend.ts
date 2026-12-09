@@ -53,6 +53,8 @@ import type {
   CustomerProfile,
   DeliveryCarrier,
   DiningTable,
+  FixedCostItem,
+  GuestStoreMenuData,
   Ingredient,
   LicenseKey,
   MenuItem,
@@ -61,6 +63,7 @@ import type {
   OrderItem,
   Promotion,
   PurchaseOrder,
+  QrOrder,
   RecipeIngredient,
   SalesChannel,
   StaffMember,
@@ -71,6 +74,7 @@ import type {
   Supplier,
   SystemAnnouncement,
   TableStatus,
+  TimeLog,
   UserRole,
 } from '../types/pos';
 import { stripVietnameseAccents } from '../data/recipeSuggestions';
@@ -81,6 +85,7 @@ import {
   computeOrderTotals,
   computePlatformFee,
   computePurchaseOrderTotals,
+  computeRecipeCogs,
   computeShiftSummary,
   computeStockDeductions,
   extendLicenseExpiry,
@@ -100,15 +105,22 @@ import {
   resolveMenuItemPriceForChannel,
   resolveStoreToppings,
 } from '../utils/posMath';
+import {
+  computeShiftDurationMinutes,
+  computeShiftEstimatedPay,
+} from '../utils/posFeatureMath';
 import type {
   AddOrderItemPayload,
   AdjustStockPayload,
   AdminOverviewData,
+  BulkRestockItemPayload,
   CheckoutOrderPayload,
   CollectDebtPayload,
   CreateOnlineOrderPayload,
   CreatePurchaseOrderPayload,
   DopiBackend,
+  SplitAndCheckoutOrderPayload,
+  SubmitGuestQrOrderPayload,
 } from './backendTypes';
 
 const STAFF_SESSION_KEY = 'dopi_pos_firebase_staff_session_v2';
@@ -141,6 +153,12 @@ interface FirestoreErrorInfo {
 
 function normalizeStaffRole(raw?: string): StaffRole {
   return raw === 'cashier' ? 'cashier' : 'order';
+}
+
+function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
+  return Object.fromEntries(
+    Object.entries(obj).filter(([, v]) => v !== undefined)
+  ) as T;
 }
 
 const PENDING_STORE_NAME_PREFIX = 'dopi_pos_pending_store_name_';
@@ -429,6 +447,8 @@ class FirebaseBackend implements DopiBackend {
                   staffCredentialHash: hash,
                   role: normalizeStaffRole(lookupData.role),
                   name: lookupData.name || parsed.name,
+                  wageType: lookupData.wageType === 'per_shift' ? 'per_shift' : 'hourly',
+                  wageRate: Math.max(0, Number(lookupData.wageRate) || 0),
                   isSuperAdmin: false,
                 };
               }
@@ -704,6 +724,8 @@ class FirebaseBackend implements DopiBackend {
       storeId: codeData.storeId,
       storeCode: codeData.storeCode,
       staffCredentialHash: matchedHash,
+      wageType: data.wageType === 'per_shift' ? 'per_shift' : 'hourly',
+      wageRate: Math.max(0, Number(data.wageRate) || 0),
       isSuperAdmin: false,
     };
     localStorage.setItem(STAFF_SESSION_KEY, JSON.stringify(session));
@@ -772,7 +794,8 @@ class FirebaseBackend implements DopiBackend {
     storeId: string,
     onData: (snapshot: StoreSnapshot) => void,
     onError?: (err: Error) => void,
-    role: UserRole = 'owner'
+    role: UserRole = 'owner',
+    staffId?: string
   ): () => void {
     const { db } = this.ensureInit();
     let store: StoreProfile | null = null;
@@ -790,6 +813,9 @@ class FirebaseBackend implements DopiBackend {
     let staff: StaffMember[] = [];
     let shifts: CashShift[] = [];
     let auditLogs: AuditLog[] = [];
+    let qrOrders: QrOrder[] = [];
+    let timeLogs: TimeLog[] = [];
+    let fixedCosts: FixedCostItem[] = [];
 
     let disposed = false;
     let hasEmittedInitial = false;
@@ -814,7 +840,7 @@ class FirebaseBackend implements DopiBackend {
           toppings: resolveStoreToppings(store.toppings),
         },
         tables: [...tables].sort((a, b) => a.name.localeCompare(b.name, 'vi')),
-        menuItems: [...menuItems],
+        menuItems: menuItems.map((m) => ({ ...m, isPinned: Boolean(m.isPinned) })),
         promotions: [...promotions].sort((a, b) => b.createdAt - a.createdAt),
         customers: [...customers].sort((a, b) => b.points - a.points),
         debts: [...debts].sort((a, b) => b.createdAt - a.createdAt),
@@ -827,6 +853,9 @@ class FirebaseBackend implements DopiBackend {
         staff: [...staff],
         shifts: [...shifts].sort((a, b) => b.openedAt - a.openedAt),
         auditLogs: [...auditLogs].sort((a, b) => b.createdAt - a.createdAt),
+        qrOrders: [...qrOrders].sort((a, b) => b.createdAt - a.createdAt),
+        timeLogs: [...timeLogs].sort((a, b) => b.checkIn - a.checkIn),
+        fixedCosts: [...fixedCosts],
       });
     };
 
@@ -922,7 +951,28 @@ class FirebaseBackend implements DopiBackend {
         },
         handleErr(`stores/${storeId}/order_items`, OperationType.LIST)
       ),
+      onSnapshot(
+        query(collection(db, 'stores', storeId, 'qr_orders'), orderBy('createdAt', 'desc'), limit(60)),
+        (s) => {
+          qrOrders = s.docs.map((d) => d.data() as QrOrder);
+          emit();
+        },
+        handleErr(`stores/${storeId}/qr_orders`, OperationType.LIST)
+      ),
     ];
+
+    if (!isOwnerLike && staffId) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'stores', storeId, 'time_logs'), where('staffId', '==', staffId), limit(60)),
+          (s) => {
+            timeLogs = s.docs.map((d) => d.data() as TimeLog);
+            emit();
+          },
+          handleErr(`stores/${storeId}/time_logs`, OperationType.LIST)
+        )
+      );
+    }
 
     // CRM & Công nợ: Chủ quán & Thu ngân
     if (isOwnerLike || role === 'cashier') {
@@ -994,11 +1044,32 @@ class FirebaseBackend implements DopiBackend {
           (s) => {
             staff = s.docs.map((d) => {
               const raw = d.data() as StaffMember;
-              return { ...raw, role: normalizeStaffRole(raw.role) };
+              return {
+                ...raw,
+                role: normalizeStaffRole(raw.role),
+                wageType: raw.wageType === 'per_shift' ? 'per_shift' : 'hourly',
+                wageRate: Math.max(0, Number(raw.wageRate) || 0),
+              };
             });
             emit();
           },
           handleErr(`stores/${storeId}/staff`, OperationType.LIST)
+        ),
+        onSnapshot(
+          query(collection(db, 'stores', storeId, 'time_logs'), orderBy('checkIn', 'desc'), limit(300)),
+          (s) => {
+            timeLogs = s.docs.map((d) => d.data() as TimeLog);
+            emit();
+          },
+          handleErr(`stores/${storeId}/time_logs`, OperationType.LIST)
+        ),
+        onSnapshot(
+          collection(db, 'stores', storeId, 'fixed_costs'),
+          (s) => {
+            fixedCosts = s.docs.map((d) => d.data() as FixedCostItem);
+            emit();
+          },
+          handleErr(`stores/${storeId}/fixed_costs`, OperationType.LIST)
         ),
         onSnapshot(
           query(collection(db, 'stores', storeId, 'audit_logs'), orderBy('createdAt', 'desc'), limit(200)),
@@ -2400,12 +2471,16 @@ class FirebaseBackend implements DopiBackend {
   async saveStaff(storeId: string, member: StaffMember): Promise<void> {
     const { db } = this.ensureInit();
     const id = member.id || generateId('stf');
+    const wageType = member.wageType === 'per_shift' ? 'per_shift' : 'hourly';
+    const wageRate = Math.max(0, Number(member.wageRate) || 0);
     const normalized: StaffMember = {
       ...member,
       id,
       role: normalizeStaffRole(member.role),
       email: normalizeEmail(member.email),
       phone: normalizePhone(member.phone),
+      wageType,
+      wageRate,
       createdAt: member.createdAt || Date.now(),
     };
     const scopedHash = hashStaffCredential(normalized.email, normalized.phone, storeId);
@@ -2417,6 +2492,8 @@ class FirebaseBackend implements DopiBackend {
       name: normalized.name,
       role: normalized.role,
       active: normalized.active,
+      wageType,
+      wageRate,
     });
     await batch.commit();
   }
@@ -2433,7 +2510,15 @@ class FirebaseBackend implements DopiBackend {
     batch.update(ref, { active });
     batch.set(
       doc(db, 'staff_lookup', scopedHash),
-      { storeId, staffId, name: member.name, role: normalizeStaffRole(member.role), active },
+      {
+        storeId,
+        staffId,
+        name: member.name,
+        role: normalizeStaffRole(member.role),
+        active,
+        wageType: member.wageType === 'per_shift' ? 'per_shift' : 'hourly',
+        wageRate: Math.max(0, Number(member.wageRate) || 0),
+      },
       { merge: true }
     );
     // Cập nhật luôn khóa cũ nếu tồn tại để đảm bảo khóa tức thì
@@ -2790,6 +2875,856 @@ class FirebaseBackend implements DopiBackend {
       throw new Error('Vui lòng xác thực Email quản trị trước khi xóa thông báo.');
     }
     await deleteDoc(doc(db, 'system_announcements', announcementId));
+  }
+
+  // =====================================================================
+  // TABLE QR SELF-ORDER (GUEST + STAFF/OWNER APPROVAL)
+  // =====================================================================
+
+  async loadGuestStoreMenu(storeIdentifier: string, tableId: string): Promise<GuestStoreMenuData> {
+    const { db } = this.ensureInit();
+    const rawIdent = storeIdentifier.trim();
+    if (!rawIdent || !tableId.trim()) {
+      throw new Error('Liên kết QR không hợp lệ hoặc thiếu thông tin bàn.');
+    }
+
+    let resolvedStoreId = rawIdent;
+    const maybeCode = normalizeStoreCode(rawIdent);
+    if (maybeCode && !rawIdent.startsWith('store_')) {
+      const codeSnap = await getDoc(doc(db, 'store_codes', maybeCode)).catch(() => null);
+      if (codeSnap?.exists()) {
+        resolvedStoreId = (codeSnap.data() as { storeId: string }).storeId;
+      }
+    }
+
+    let storeSnap = await getDoc(doc(db, 'stores', resolvedStoreId)).catch(() => null);
+    if ((!storeSnap || !storeSnap.exists()) && maybeCode) {
+      const codeSnap = await getDoc(doc(db, 'store_codes', maybeCode)).catch(() => null);
+      if (codeSnap?.exists()) {
+        resolvedStoreId = (codeSnap.data() as { storeId: string }).storeId;
+        storeSnap = await getDoc(doc(db, 'stores', resolvedStoreId)).catch(() => null);
+      }
+    }
+
+    if (!storeSnap || !storeSnap.exists()) {
+      throw new Error('Không tìm thấy thông tin quán từ mã QR này.');
+    }
+
+    const storeData = storeSnap.data() as StoreProfile;
+    const [tableSnap, menuSnap] = await Promise.all([
+      getDoc(doc(db, 'stores', resolvedStoreId, 'tables', tableId)),
+      getDocs(collection(db, 'stores', resolvedStoreId, 'menu_items')),
+    ]);
+
+    if (!tableSnap.exists()) {
+      throw new Error('Bàn này không còn tồn tại hoặc đã được thay đổi.');
+    }
+    const table = tableSnap.data() as DiningTable;
+
+    // Chỉ trả về thông tin menu công khai, tuyệt đối không lộ dữ liệu doanh thu/nhân sự/cài đặt nội bộ
+    const sanitizedMenu: MenuItem[] = menuSnap.docs.map((d) => {
+      const m = d.data() as MenuItem;
+      return {
+        id: m.id,
+        sku: m.sku,
+        name: m.name,
+        category: m.category,
+        unit: m.unit,
+        price: m.price,
+        originalPrice: m.originalPrice,
+        description: m.description,
+        available: m.available,
+        isDrink: m.isDrink,
+        accentColor: m.accentColor,
+        imageUrl: m.imageUrl,
+        recipe: [],
+        isCombo: m.isCombo,
+        isPinned: Boolean(m.isPinned),
+      };
+    });
+
+    return {
+      storeId: storeData.id || resolvedStoreId,
+      storeCode: storeData.storeCode,
+      storeName: storeData.name,
+      storeAddress: storeData.address,
+      storePhone: storeData.phone,
+      tableId: table.id,
+      tableName: table.name,
+      menuItems: sanitizedMenu,
+      toppings: resolveStoreToppings(storeData.toppings),
+    };
+  }
+
+  async submitGuestQrOrder(payload: SubmitGuestQrOrderPayload): Promise<QrOrder> {
+    const { db } = this.ensureInit();
+    if (!payload.items || payload.items.length === 0) {
+      throw new Error('Vui lòng chọn ít nhất 1 món trước khi gửi.');
+    }
+
+    const [storeSnap, tableSnap, menuSnap] = await Promise.all([
+      getDoc(doc(db, 'stores', payload.storeId)),
+      getDoc(doc(db, 'stores', payload.storeId, 'tables', payload.tableId)),
+      getDocs(collection(db, 'stores', payload.storeId, 'menu_items')),
+    ]);
+
+    if (!storeSnap.exists()) throw new Error('Không tìm thấy cửa hàng.');
+    if (!tableSnap.exists()) throw new Error('Bàn này không còn tồn tại.');
+
+    const storeData = storeSnap.data() as StoreProfile;
+    const table = tableSnap.data() as DiningTable;
+    const menuMap = new Map(menuSnap.docs.map((d) => [d.id, d.data() as MenuItem]));
+    const toppingsMap = new Map(resolveStoreToppings(storeData.toppings).map((t) => [t.id, t]));
+
+    const cleanItems = payload.items.map((raw) => {
+      const menuItem = menuMap.get(raw.menuItemId);
+      if (!menuItem || !menuItem.available) {
+        throw new Error(`Món "${raw.menuItemName}" hiện đã tạm hết hàng.`);
+      }
+      const cleanToppings = (raw.toppings || [])
+        .map((t) => toppingsMap.get(t.id) || t)
+        .filter((t) => t && t.name);
+      const quantity = Math.max(1, Math.min(99, Math.round(raw.quantity || 1)));
+      const unitPrice = computeItemUnitPrice(menuItem.price, raw.size, menuItem.isDrink, cleanToppings);
+      return stripUndefined({
+        menuItemId: menuItem.id,
+        menuItemName: menuItem.name,
+        category: menuItem.category,
+        unit: menuItem.unit || (menuItem.isDrink ? 'Ly' : 'Phần'),
+        basePrice: menuItem.price,
+        quantity,
+        size: raw.size,
+        sugar: raw.sugar,
+        ice: raw.ice,
+        toppings: cleanToppings.map((t) => ({ id: t.id, name: t.name, price: t.price })),
+        note: (raw.note || '').trim().slice(0, 140),
+        isDrink: menuItem.isDrink,
+        unitPrice,
+        lineTotal: unitPrice * quantity,
+      });
+    });
+
+    const id = generateId('qro');
+    const estimatedTotal = cleanItems.reduce((s, it) => s + it.lineTotal, 0);
+    const record = stripUndefined({
+      id,
+      storeId: payload.storeId,
+      tableId: table.id,
+      tableName: table.name,
+      guestNote: (payload.guestNote || '').trim().slice(0, 160) || undefined,
+      items: cleanItems,
+      estimatedTotal,
+      status: 'pending' as const,
+      createdAt: Date.now(),
+    }) as QrOrder;
+
+    await setDoc(doc(db, 'stores', payload.storeId, 'qr_orders', id), record);
+    return record;
+  }
+
+  async approveQrOrder(
+    storeId: string,
+    qrOrderId: string,
+    actor: AuthSession
+  ): Promise<{ order: Order; tableName: string; itemCount: number }> {
+    const { auth, db } = this.ensureInit();
+    const isOwnerSignedIn = Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+
+    const qrRef = doc(db, 'stores', storeId, 'qr_orders', qrOrderId);
+    const [qrSnap, storeSnap, menuSnap, ingSnap] = await Promise.all([
+      getDoc(qrRef),
+      getDoc(doc(db, 'stores', storeId)),
+      getDocs(collection(db, 'stores', storeId, 'menu_items')),
+      isOwnerSignedIn
+        ? getDocs(collection(db, 'stores', storeId, 'ingredients')).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    if (!qrSnap.exists()) throw new Error('Không tìm thấy yêu cầu gọi món QR.');
+    const qrOrder = qrSnap.data() as QrOrder;
+    if (qrOrder.status !== 'pending') {
+      throw new Error('Yêu cầu gọi món QR này đã được xử lý trước đó.');
+    }
+
+    const storeData = storeSnap.data() as StoreProfile | undefined;
+    const menuItems = menuSnap.docs.map((d) => d.data() as MenuItem);
+    const menuMap = new Map(menuItems.map((m) => [m.id, m]));
+    const ingredients = ingSnap ? ingSnap.docs.map((d) => d.data() as Ingredient) : [];
+    const storeToppings = resolveStoreToppings(storeData?.toppings);
+
+    const toppingCostMap = new Map(
+      storeToppings.map((tp) => {
+        const ingCost = (tp.recipe || []).reduce((acc, r) => {
+          const ing = ingredients.find((i) => i.id === r.ingredientId);
+          return acc + (ing ? computeIngredientUnitCost(ing) * r.quantity : 0);
+        }, 0);
+        return [tp.id, ingCost];
+      })
+    );
+
+    const tableRef = doc(db, 'stores', storeId, 'tables', qrOrder.tableId);
+    const now = Date.now();
+
+    const resultOrder = await runTransaction(db, async (tx) => {
+      const liveQrSnap = await tx.get(qrRef);
+      if (!liveQrSnap.exists()) throw new Error('Yêu cầu gọi món QR không còn tồn tại.');
+      const liveQr = liveQrSnap.data() as QrOrder;
+      if (liveQr.status !== 'pending') {
+        throw new Error('Đơn QR này đã được thiết bị khác xử lý.');
+      }
+
+      const tableSnap = await tx.get(tableRef);
+      if (!tableSnap.exists()) throw new Error('Không tìm thấy bàn tương ứng.');
+      const table = tableSnap.data() as DiningTable;
+
+      let order: Order | null = null;
+      let orderRef;
+      if (table.activeOrderId) {
+        const candidateRef = doc(db, 'stores', storeId, 'orders', table.activeOrderId);
+        const orderSnap = await tx.get(candidateRef);
+        if (orderSnap.exists()) {
+          const existing = orderSnap.data() as Order;
+          if (existing.status === 'open' || existing.status === 'waiting_payment') {
+            order = existing;
+            orderRef = candidateRef;
+          }
+        }
+      }
+
+      if (!order || !orderRef) {
+        const orderId = generateId('ord');
+        orderRef = doc(db, 'stores', storeId, 'orders', orderId);
+        const defaultChannel: SalesChannel = table.zone === 'Mang về' ? 'takeaway' : 'dine_in';
+        order = {
+          id: orderId,
+          orderCode: generateOrderCode(),
+          tableId: table.id,
+          tableName: table.name,
+          channel: defaultChannel,
+          platformFeePercent: 0,
+          platformFeeAmount: 0,
+          status: 'open',
+          subtotal: 0,
+          discountType: 'percent',
+          discountValue: 0,
+          discountAmount: 0,
+          vatPercent: 0,
+          vatAmount: 0,
+          totalAmount: 0,
+          totalCogs: 0,
+          paymentMethod: null,
+          cashPaid: 0,
+          transferPaid: 0,
+          changeGiven: 0,
+          createdByName: actor.name,
+          createdAt: now,
+          paidAt: null,
+        };
+        tx.update(tableRef, {
+          activeOrderId: orderId,
+          status: 'serving',
+          openedAt: table.openedAt || now,
+        });
+      }
+
+      let addedSubtotal = 0;
+      let addedCogs = 0;
+      let itemUnits = 0;
+
+      for (const qItem of liveQr.items) {
+        const menuItem = menuMap.get(qItem.menuItemId);
+        const baseCogs =
+          menuItem && ingredients.length > 0
+            ? computeRecipeCogs(menuItem, ingredients, menuItems).cogs
+            : 0;
+        const toppingsCogs = (qItem.toppings || []).reduce(
+          (acc, t) => acc + (toppingCostMap.get(t.id) || 0),
+          0
+        );
+        const unitCogs = Math.round((baseCogs + toppingsCogs) * 100) / 100;
+        const unitPrice = Math.max(
+          0,
+          menuItem
+            ? resolveMenuItemPriceForChannel(menuItem, order.channel) +
+                (qItem.unitPrice - qItem.basePrice)
+            : qItem.unitPrice
+        );
+
+        itemUnits += qItem.quantity;
+        addedSubtotal += unitPrice * qItem.quantity;
+        addedCogs += unitCogs * qItem.quantity;
+
+        const itemId = generateId('item');
+        const orderItem = stripUndefined({
+          id: itemId,
+          orderId: order.id,
+          tableId: table.id,
+          tableName: table.name,
+          menuItemId: qItem.menuItemId,
+          menuItemName: qItem.menuItemName,
+          unit: qItem.unit || (qItem.isDrink ? 'Ly' : 'Phần'),
+          quantity: qItem.quantity,
+          basePrice: qItem.basePrice,
+          unitPrice,
+          unitCogs,
+          size: qItem.size,
+          sugar: qItem.sugar,
+          ice: qItem.ice,
+          toppings: qItem.toppings || [],
+          note: [qItem.note, liveQr.guestNote ? `(QR: ${liveQr.guestNote})` : '']
+            .filter(Boolean)
+            .join(' — '),
+          status: 'active' as const,
+          orderedByName: `Khách QR · Duyệt bởi ${actor.name}`,
+          orderedByRole: actor.role,
+          orderedAt: now,
+          updatedAt: now,
+        }) as unknown as OrderItem;
+        tx.set(doc(db, 'stores', storeId, 'order_items', itemId), orderItem);
+      }
+
+      const nextSubtotal = (order.subtotal || 0) + addedSubtotal;
+      const nextTotalCogs = Math.round(((order.totalCogs || 0) + addedCogs) * 100) / 100;
+      const discountAmt =
+        order.discountType === 'percent'
+          ? Math.round((nextSubtotal * (order.discountValue || 0)) / 100)
+          : Math.min(nextSubtotal, order.discountValue || 0);
+      const afterDiscount = Math.max(0, nextSubtotal - discountAmt - (order.pointsDiscount || 0));
+      const vatAmt = Math.round((afterDiscount * (order.vatPercent || 0)) / 100);
+      const totalAmt = afterDiscount + vatAmt;
+      const platFee = computePlatformFee(nextSubtotal, order.platformFeePercent || 0);
+
+      const nextOrder = stripUndefined({
+        ...order,
+        subtotal: nextSubtotal,
+        discountAmount: discountAmt,
+        vatAmount: vatAmt,
+        totalAmount: totalAmt,
+        platformFeeAmount: platFee,
+        totalCogs: nextTotalCogs,
+      }) as unknown as Order;
+
+      tx.set(orderRef, nextOrder);
+      tx.update(qrRef, {
+        status: 'approved',
+        processedAt: now,
+        processedBy: actor.name,
+        orderId: nextOrder.id,
+      });
+
+      const logId = generateId('log');
+      tx.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+        id: logId,
+        action: 'qr_order',
+        actorName: actor.name,
+        actorRole: actor.role,
+        details: `Duyệt đơn QR tại ${table.name} (${itemUnits} món — Đơn ${nextOrder.orderCode})`,
+        amountImpact: liveQr.estimatedTotal,
+        createdAt: now,
+      } satisfies AuditLog);
+
+      return { order: nextOrder, tableName: table.name, itemCount: itemUnits };
+    });
+
+    return resultOrder;
+  }
+
+  async rejectQrOrder(storeId: string, qrOrderId: string, actor: AuthSession): Promise<void> {
+    const { db } = this.ensureInit();
+    const qrRef = doc(db, 'stores', storeId, 'qr_orders', qrOrderId);
+    const snap = await getDoc(qrRef).catch(() => null);
+    const qrOrder = snap?.data() as QrOrder | undefined;
+    const batch = writeBatch(db);
+    batch.delete(qrRef);
+    if (qrOrder) {
+      const logId = generateId('log');
+      batch.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+        id: logId,
+        action: 'qr_order',
+        actorName: actor.name,
+        actorRole: actor.role,
+        details: `Từ chối / hủy yêu cầu gọi món QR tại ${qrOrder.tableName} (~${qrOrder.estimatedTotal.toLocaleString('vi-VN')}đ)`,
+        amountImpact: 0,
+        createdAt: Date.now(),
+      } satisfies AuditLog);
+    }
+    await batch.commit();
+  }
+
+  // =====================================================================
+  // STAFF ATTENDANCE & PAYROLL TIME LOGS
+  // =====================================================================
+
+  async checkInStaff(storeId: string, actor: AuthSession): Promise<TimeLog> {
+    const { db } = this.ensureInit();
+    const existingSnap = await getDocs(
+      query(collection(db, 'stores', storeId, 'time_logs'), where('staffId', '==', actor.uid), limit(25))
+    );
+    const openDoc = existingSnap.docs
+      .map((d) => d.data() as TimeLog)
+      .find((t) => t.checkOut === null);
+    if (openDoc) return openDoc;
+
+    // Lấy mức lương mới nhất nếu có trên staff_lookup
+    let wageType = actor.wageType || 'hourly';
+    let wageRate = Math.max(0, Number(actor.wageRate) || 0);
+    if (actor.staffCredentialHash) {
+      const lookup = await getDoc(doc(db, 'staff_lookup', actor.staffCredentialHash)).catch(() => null);
+      if (lookup?.exists()) {
+        const d = lookup.data();
+        wageType = d.wageType === 'per_shift' ? 'per_shift' : 'hourly';
+        wageRate = Math.max(0, Number(d.wageRate) || 0);
+      }
+    }
+
+    const now = Date.now();
+    const id = generateId('tlog');
+    const log = stripUndefined({
+      id,
+      storeId,
+      staffId: actor.uid,
+      staffName: actor.name,
+      staffRole: actor.role === 'cashier' ? 'cashier' : 'order',
+      staffCredentialHash: actor.staffCredentialHash,
+      checkIn: now,
+      checkOut: null,
+      totalMinutes: 0,
+      wageType,
+      wageRate,
+      estimatedPay: 0,
+      createdAt: now,
+      updatedAt: now,
+    }) as TimeLog;
+
+    await setDoc(doc(db, 'stores', storeId, 'time_logs', id), log);
+    return log;
+  }
+
+  async checkOutStaff(storeId: string, timeLogId: string, actor: AuthSession): Promise<TimeLog> {
+    const { db } = this.ensureInit();
+    const ref = doc(db, 'stores', storeId, 'time_logs', timeLogId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) throw new Error('Không tìm thấy phiên chấm công đang mở.');
+    const existing = snap.data() as TimeLog;
+    if (existing.checkOut !== null) return existing;
+
+    let wageType = existing.wageType || actor.wageType || 'hourly';
+    let wageRate = Math.max(0, Number(existing.wageRate ?? actor.wageRate ?? 0));
+    if (actor.staffCredentialHash) {
+      const lookup = await getDoc(doc(db, 'staff_lookup', actor.staffCredentialHash)).catch(() => null);
+      if (lookup?.exists()) {
+        const d = lookup.data();
+        wageType = d.wageType === 'per_shift' ? 'per_shift' : 'hourly';
+        wageRate = Math.max(0, Number(d.wageRate) || 0);
+      }
+    }
+
+    const now = Date.now();
+    const totalMinutes = computeShiftDurationMinutes(existing.checkIn, now);
+    const estimatedPay = computeShiftEstimatedPay(totalMinutes, wageType, wageRate);
+
+    const updated = stripUndefined({
+      ...existing,
+      checkOut: now,
+      totalMinutes,
+      wageType,
+      wageRate,
+      estimatedPay,
+      staffCredentialHash: existing.staffCredentialHash || actor.staffCredentialHash,
+      updatedAt: now,
+    }) as TimeLog;
+
+    await setDoc(ref, updated, { merge: true });
+    return updated;
+  }
+
+  async saveTimeLog(storeId: string, log: TimeLog, actor: AuthSession): Promise<TimeLog> {
+    const { db } = this.ensureInit();
+    const now = Date.now();
+    const id = log.id || generateId('tlog');
+    const wageType = log.wageType === 'per_shift' ? 'per_shift' : 'hourly';
+    const wageRate = Math.max(0, Number(log.wageRate) || 0);
+    const totalMinutes =
+      log.checkOut !== null ? computeShiftDurationMinutes(log.checkIn, log.checkOut) : 0;
+    const estimatedPay =
+      log.checkOut !== null ? computeShiftEstimatedPay(totalMinutes, wageType, wageRate) : 0;
+
+    const clean = stripUndefined({
+      ...log,
+      id,
+      storeId,
+      wageType,
+      wageRate,
+      totalMinutes,
+      estimatedPay,
+      editedByOwner: actor.role === 'owner' || actor.role === 'super_admin',
+      createdAt: log.createdAt || now,
+      updatedAt: now,
+    }) as TimeLog;
+
+    await setDoc(doc(db, 'stores', storeId, 'time_logs', id), clean);
+    return clean;
+  }
+
+  async deleteTimeLog(storeId: string, timeLogId: string): Promise<void> {
+    const { db } = this.ensureInit();
+    await deleteDoc(doc(db, 'stores', storeId, 'time_logs', timeLogId));
+  }
+
+  // =====================================================================
+  // MONTHLY FIXED COSTS (OPEX)
+  // =====================================================================
+
+  async saveFixedCostsForMonth(
+    storeId: string,
+    monthKey: string,
+    items: FixedCostItem[]
+  ): Promise<void> {
+    const { db } = this.ensureInit();
+    const existingSnap = await getDocs(
+      query(collection(db, 'stores', storeId, 'fixed_costs'), where('monthKey', '==', monthKey))
+    );
+    const batch = writeBatch(db);
+    const incomingIds = new Set(items.map((i) => i.id).filter(Boolean));
+    existingSnap.docs.forEach((d) => {
+      if (!incomingIds.has(d.id)) {
+        batch.delete(d.ref);
+      }
+    });
+    const now = Date.now();
+    items.forEach((c) => {
+      const id = c.id || generateId('opex');
+      const record = stripUndefined({
+        ...c,
+        id,
+        storeId,
+        monthKey,
+        amount: Math.max(0, Math.round(Number(c.amount) || 0)),
+        updatedAt: now,
+      }) as FixedCostItem;
+      batch.set(doc(db, 'stores', storeId, 'fixed_costs', id), record);
+    });
+    await batch.commit();
+  }
+
+  // =====================================================================
+  // SPLIT BILL, QUICK-PIN BEST SELLERS, BULK RESTOCK
+  // =====================================================================
+
+  async splitAndCheckoutOrder(
+    storeId: string,
+    payload: SplitAndCheckoutOrderPayload
+  ): Promise<Order> {
+    const { auth, db } = this.ensureInit();
+    const isOwnerSignedIn = Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+
+    const origOrderRef = doc(db, 'stores', storeId, 'orders', payload.orderId);
+    const tableRef = doc(db, 'stores', storeId, 'tables', payload.tableId);
+    const [storeSnap, menuSnap, itemsSnap] = await Promise.all([
+      getDoc(doc(db, 'stores', storeId)),
+      getDocs(collection(db, 'stores', storeId, 'menu_items')),
+      getDocs(
+        query(collection(db, 'stores', storeId, 'order_items'), where('orderId', '==', payload.orderId))
+      ),
+    ]);
+
+    const storeProfile = storeSnap.data() as StoreProfile | undefined;
+    const menuItems = menuSnap.docs.map((d) => d.data() as MenuItem);
+    const itemsMap = new Map(itemsSnap.docs.map((d) => [d.id, d.data() as OrderItem]));
+    const now = Date.now();
+    const splitOrderId = generateId('ord');
+    const splitOrderCode = generateOrderCode();
+    const splitOrderRef = doc(db, 'stores', storeId, 'orders', splitOrderId);
+
+    const { splitOrder, splitItems } = await runTransaction(db, async (tx) => {
+      const liveOrigSnap = await tx.get(origOrderRef);
+      if (!liveOrigSnap.exists()) throw new Error('Không tìm thấy hóa đơn gốc để tách.');
+      const origOrder = liveOrigSnap.data() as Order;
+      if (origOrder.status === 'paid' || origOrder.status === 'cancelled') {
+        throw new Error('Hóa đơn gốc đã kết thúc trên một thiết bị khác.');
+      }
+
+      const chosenItems: OrderItem[] = [];
+      let splitUnits = 0;
+      const workingItems = new Map<string, OrderItem>(
+        Array.from(itemsMap.entries()).map(([k, v]) => [k, { ...v }])
+      );
+
+      for (const sel of payload.selections) {
+        const reqQty = Math.max(0, Math.round(sel.quantity || 0));
+        if (reqQty <= 0) continue;
+        const itemRef = doc(db, 'stores', storeId, 'order_items', sel.orderItemId);
+        const liveItemSnap = await tx.get(itemRef);
+        if (!liveItemSnap.exists()) continue;
+        const origItem = liveItemSnap.data() as OrderItem;
+        if (origItem.orderId !== origOrder.id || isItemCancelled(origItem)) continue;
+
+        const effectiveQty = Math.min(origItem.quantity, reqQty);
+        if (effectiveQty <= 0) continue;
+        splitUnits += effectiveQty;
+
+        if (effectiveQty >= origItem.quantity) {
+          tx.update(itemRef, { orderId: splitOrderId, updatedAt: now });
+          const moved: OrderItem = { ...origItem, orderId: splitOrderId, updatedAt: now };
+          chosenItems.push(moved);
+          workingItems.set(origItem.id, moved);
+        } else {
+          const remainQty = origItem.quantity - effectiveQty;
+          tx.update(itemRef, { quantity: remainQty, updatedAt: now });
+          workingItems.set(origItem.id, { ...origItem, quantity: remainQty, updatedAt: now });
+
+          const clonedId = generateId('item');
+          const cloned = stripUndefined({
+            ...origItem,
+            id: clonedId,
+            orderId: splitOrderId,
+            quantity: effectiveQty,
+            updatedAt: now,
+          }) as unknown as OrderItem;
+          tx.set(doc(db, 'stores', storeId, 'order_items', clonedId), cloned);
+          chosenItems.push(cloned);
+        }
+      }
+
+      if (chosenItems.length === 0) {
+        throw new Error('Vui lòng chọn ít nhất 1 món để tách thanh toán.');
+      }
+
+      const splitTotals = computeOrderTotals({
+        items: chosenItems,
+        discountType: 'amount',
+        discountValue: 0,
+        vatPercent: payload.vatPercent,
+        pointsDiscount: 0,
+        platformFeePercent: payload.platformFeePercent,
+      });
+
+      const createdSplit = stripUndefined({
+        id: splitOrderId,
+        orderCode: splitOrderCode,
+        tableId: origOrder.tableId,
+        tableName: `${origOrder.tableName} (Tách đơn)`,
+        channel: payload.channel,
+        platformFeePercent: payload.platformFeePercent,
+        platformFeeAmount: splitTotals.platformFeeAmount,
+        status: 'paid' as const,
+        subtotal: splitTotals.subtotal,
+        discountType: 'amount' as const,
+        discountValue: 0,
+        discountAmount: 0,
+        orderNote: [
+          `Tách từ đơn ${origOrder.orderCode}`,
+          payload.orderNote?.trim() || '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        orderType: 'pos' as const,
+        vatPercent: payload.vatPercent,
+        vatAmount: splitTotals.vatAmount,
+        totalAmount: splitTotals.totalAmount,
+        totalCogs: splitTotals.totalCogs,
+        paymentMethod: payload.paymentMethod,
+        cashPaid: payload.cashPaid,
+        transferPaid: payload.transferPaid,
+        changeGiven: payload.changeGiven,
+        createdByName: payload.actor.name,
+        paidByName: payload.actor.name,
+        createdAt: now,
+        paidAt: now,
+      }) as unknown as Order;
+
+      tx.set(splitOrderRef, createdSplit);
+
+      const remaining = Array.from(workingItems.values()).filter(
+        (it) => it.orderId === origOrder.id && !isItemCancelled(it)
+      );
+      if (remaining.length === 0) {
+        tx.update(origOrderRef, { status: 'cancelled' });
+        tx.update(tableRef, { status: 'available', activeOrderId: null, openedAt: null });
+      } else {
+        const origTotals = computeOrderTotals({
+          items: remaining,
+          discountType: origOrder.discountType,
+          discountValue: origOrder.discountValue,
+          vatPercent: origOrder.vatPercent,
+          pointsDiscount: origOrder.pointsDiscount || 0,
+          platformFeePercent: origOrder.platformFeePercent || 0,
+        });
+        tx.update(origOrderRef, {
+          subtotal: origTotals.subtotal,
+          discountAmount: origTotals.discountAmount,
+          vatAmount: origTotals.vatAmount,
+          totalAmount: origTotals.totalAmount,
+          platformFeeAmount: origTotals.platformFeeAmount,
+          totalCogs: origTotals.totalCogs,
+        });
+      }
+
+      const logId = generateId('log');
+      tx.set(doc(db, 'stores', storeId, 'audit_logs', logId), {
+        id: logId,
+        action: 'split_bill',
+        actorName: payload.actor.name,
+        actorRole: payload.actor.role,
+        details: `Tách ${splitUnits} phần từ ${origOrder.orderCode} (${origOrder.tableName}) -> Hóa đơn ${splitOrderCode} (${splitTotals.totalAmount.toLocaleString('vi-VN')}đ)`,
+        amountImpact: splitTotals.totalAmount,
+        createdAt: now,
+      } satisfies AuditLog);
+
+      return { splitOrder: createdSplit, splitItems: chosenItems };
+    });
+
+    if (isOwnerSignedIn) {
+      const [ingSnap, shiftSnap] = await Promise.all([
+        getDocs(collection(db, 'stores', storeId, 'ingredients')),
+        getDocs(query(collection(db, 'stores', storeId, 'shifts'), where('status', '==', 'open'))),
+      ]);
+      const batch = writeBatch(db);
+      const storeToppings = resolveStoreToppings(storeProfile?.toppings);
+      const deductions = computeStockDeductions(splitItems, menuItems, storeToppings);
+      ingSnap.docs.forEach((d) => {
+        const ing = d.data() as Ingredient;
+        const used = deductions[ing.id];
+        if (used && used > 0) {
+          const roundedUsed = Math.round(used * 100) / 100;
+          const nextStock = Math.max(0, Math.round((ing.currentStock - roundedUsed) * 100) / 100);
+          batch.update(d.ref, { currentStock: nextStock });
+          const movId = generateId('mov');
+          batch.set(doc(db, 'stores', storeId, 'stock_movements', movId), {
+            id: movId,
+            ingredientId: ing.id,
+            ingredientName: ing.name,
+            baseUnit: ing.baseUnit,
+            type: 'sale',
+            deltaBaseQty: -roundedUsed,
+            previousStock: ing.currentStock,
+            newStock: nextStock,
+            unitCostAtTime: Math.round(computeIngredientUnitCost(ing) * 100) / 100,
+            referenceCode: splitOrder.orderCode,
+            note: `Tách đơn xuất bán ${splitOrder.tableName}`,
+            actorName: payload.actor.name,
+            createdAt: now,
+          } satisfies StockMovement);
+        }
+      });
+
+      if (!shiftSnap.empty) {
+        const netCash = Math.max(0, payload.cashPaid - payload.changeGiven);
+        batch.update(shiftSnap.docs[0].ref, {
+          cashSales: increment(netCash),
+          transferSales: increment(payload.transferPaid),
+        });
+      }
+      await batch.commit();
+    }
+
+    return splitOrder;
+  }
+
+  async toggleMenuPin(storeId: string, itemId: string, isPinned: boolean): Promise<void> {
+    const { db } = this.ensureInit();
+    if (isPinned) {
+      const pinnedSnap = await getDocs(
+        query(collection(db, 'stores', storeId, 'menu_items'), where('isPinned', '==', true))
+      );
+      const otherCount = pinnedSnap.docs.filter((d) => d.id !== itemId).length;
+      if (otherCount >= 8) {
+        throw new Error('Chỉ ghim tối đa 8 món bán chạy để hiển thị gọn trên POS.');
+      }
+    }
+    await updateDoc(doc(db, 'stores', storeId, 'menu_items', itemId), { isPinned });
+  }
+
+  async bulkRestockIngredients(
+    storeId: string,
+    items: BulkRestockItemPayload[],
+    actorName: string,
+    deductFromOpenShift = false
+  ): Promise<number> {
+    const { db } = this.ensureInit();
+    const ingSnap = await getDocs(collection(db, 'stores', storeId, 'ingredients'));
+    const ingMap = new Map(ingSnap.docs.map((d) => [d.id, d]));
+
+    const batch = writeBatch(db);
+    const now = Date.now();
+    let updatedCount = 0;
+    let totalSpent = 0;
+
+    for (const row of items) {
+      const qtyPurchase = Number(row.quantityPurchaseUnit || 0);
+      if (qtyPurchase <= 0) continue;
+      const docSnap = ingMap.get(row.ingredientId);
+      if (!docSnap) continue;
+      const ing = docSnap.data() as Ingredient;
+
+      const unitPrice = Math.max(0, Number(row.unitPrice ?? ing.lastImportPrice ?? 0));
+      const addedBase = Math.round(qtyPurchase * ing.conversionRate * 100) / 100;
+      const newStock = Math.round((ing.currentStock + addedBase) * 100) / 100;
+      const nextHistory = [
+        {
+          id: generateId('imp'),
+          quantityPurchaseUnit: qtyPurchase,
+          importPrice: unitPrice,
+          note: 'Nhập kho nhanh từ Phiếu đi chợ',
+          createdAt: now,
+          actorName,
+        },
+        ...(ing.history || []).slice(0, 29),
+      ];
+
+      batch.update(docSnap.ref, {
+        currentStock: newStock,
+        ...(unitPrice > 0 ? { lastImportPrice: unitPrice } : {}),
+        history: nextHistory,
+      });
+
+      const movId = generateId('mov');
+      batch.set(doc(db, 'stores', storeId, 'stock_movements', movId), {
+        id: movId,
+        ingredientId: ing.id,
+        ingredientName: ing.name,
+        baseUnit: ing.baseUnit,
+        type: 'import',
+        deltaBaseQty: addedBase,
+        previousStock: ing.currentStock,
+        newStock,
+        unitCostAtTime:
+          ing.conversionRate > 0 ? Math.round((unitPrice / ing.conversionRate) * 100) / 100 : 0,
+        referenceCode: 'DI-CHO',
+        note: 'Nhập kho nhanh từ Phiếu đi chợ',
+        actorName,
+        createdAt: now,
+      } satisfies StockMovement);
+
+      updatedCount += 1;
+      totalSpent += Math.round(qtyPurchase * unitPrice);
+    }
+
+    if (deductFromOpenShift && totalSpent > 0) {
+      const shiftSnap = await getDocs(
+        query(collection(db, 'stores', storeId, 'shifts'), where('status', '==', 'open'))
+      );
+      if (!shiftSnap.empty) {
+        const sDoc = shiftSnap.docs[0];
+        const shift = sDoc.data() as CashShift;
+        batch.update(sDoc.ref, {
+          vouchers: [
+            {
+              id: generateId('vch'),
+              type: 'out',
+              amount: totalSpent,
+              reason: `Chi tiền đi chợ nhập nhanh ${updatedCount} nguyên liệu`,
+              createdByName: actorName,
+              createdAt: now,
+            },
+            ...(shift.vouchers || []),
+          ],
+        });
+      }
+    }
+
+    await batch.commit();
+    return updatedCount;
   }
 }
 

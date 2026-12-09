@@ -9,6 +9,7 @@ import {
   Plus,
   Search,
   Sparkles,
+  Star,
   Tag,
   Trash2,
   X,
@@ -670,6 +671,23 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
     );
   }
 
+  async function handleTogglePin(item: MenuItem) {
+    const next = !item.isPinned;
+    try {
+      await dopiBackend.toggleMenuPin(snapshot.store.id, item.id, next);
+      onNotify(
+        next ? 'success' : 'info',
+        next ? `Đã ghim "${item.name}" lên ⭐ Món bán chạy` : `Đã bỏ ghim "${item.name}"`
+      );
+    } catch (err) {
+      onNotify(
+        'warning',
+        'Giới hạn món bán chạy',
+        err instanceof Error ? err.message : undefined
+      );
+    }
+  }
+
   // Topping handlers
   function openCreateTopping() {
     setEditingTopping(null);
@@ -1078,6 +1096,19 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
                               <div className="inline-flex items-center gap-1.5">
                                 <button
                                   type="button"
+                                  onClick={() => handleTogglePin(item)}
+                                  title={item.isPinned ? 'Bỏ ghim món bán chạy' : 'Ghim lên ⭐ Món bán chạy POS'}
+                                  aria-label={`Ghim món ${item.name}`}
+                                  className={`w-8 h-8 rounded-lg border flex items-center justify-center transition-colors ${
+                                    item.isPinned
+                                      ? 'border-amber-300 bg-amber-50 text-amber-500'
+                                      : 'border-slate-200 hover:bg-amber-50/70 text-slate-400 hover:text-amber-500'
+                                  }`}
+                                >
+                                  <Star className={`w-3.5 h-3.5 ${item.isPinned ? 'fill-amber-400' : ''}`} />
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => openEdit(item)}
                                   aria-label={`Sửa món ${item.name}`}
                                   className="w-8 h-8 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600 flex items-center justify-center transition-colors"
@@ -1136,6 +1167,19 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
                           </div>
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePin(item)}
+                            title={item.isPinned ? 'Bỏ ghim món bán chạy' : 'Ghim lên ⭐ Món bán chạy'}
+                            aria-label={`Ghim món ${item.name}`}
+                            className={`w-8 h-8 rounded-lg border flex items-center justify-center ${
+                              item.isPinned
+                                ? 'border-amber-300 bg-amber-50 text-amber-500'
+                                : 'border-slate-200 text-slate-400 hover:text-amber-500'
+                            }`}
+                          >
+                            <Star className={`w-3.5 h-3.5 ${item.isPinned ? 'fill-amber-400' : ''}`} />
+                          </button>
                           <button
                             type="button"
                             onClick={() => openEdit(item)}
@@ -1584,6 +1628,19 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
                               <div className="inline-flex items-center gap-1.5">
                                 <button
                                   type="button"
+                                  onClick={() => handleTogglePin(combo)}
+                                  title={combo.isPinned ? 'Bỏ ghim món bán chạy' : 'Ghim lên ⭐ Món bán chạy POS'}
+                                  aria-label={`Ghim gói ${combo.name}`}
+                                  className={`w-8 h-8 rounded-lg border flex items-center justify-center ${
+                                    combo.isPinned
+                                      ? 'border-amber-300 bg-amber-50 text-amber-500'
+                                      : 'border-slate-200 hover:bg-amber-50/70 text-slate-400 hover:text-amber-500'
+                                  }`}
+                                >
+                                  <Star className={`w-3.5 h-3.5 ${combo.isPinned ? 'fill-amber-400' : ''}`} />
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => openEditCombo(combo)}
                                   aria-label={`Sửa ${combo.name}`}
                                   className="w-8 h-8 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600 flex items-center justify-center"
@@ -1636,6 +1693,19 @@ export function MenuManageView({ snapshot, onNotify }: MenuManageViewProps) {
                           </p>
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePin(combo)}
+                            title={combo.isPinned ? 'Bỏ ghim món bán chạy' : 'Ghim lên ⭐ Món bán chạy'}
+                            aria-label={`Ghim gói ${combo.name}`}
+                            className={`w-8 h-8 rounded-lg border flex items-center justify-center ${
+                              combo.isPinned
+                                ? 'border-amber-300 bg-amber-50 text-amber-500'
+                                : 'border-slate-200 text-slate-400 hover:text-amber-500'
+                            }`}
+                          >
+                            <Star className={`w-3.5 h-3.5 ${combo.isPinned ? 'fill-amber-400' : ''}`} />
+                          </button>
                           <button
                             type="button"
                             onClick={() => openEditCombo(combo)}

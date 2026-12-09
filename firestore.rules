@@ -147,6 +147,55 @@ service cloud.firestore {
         && (!('createdByEmail' in data) || (data.createdByEmail is string && data.createdByEmail.size() <= 160));
     }
 
+    function isValidQrOrder(data, storeId) {
+      return data.keys().hasAll(['id', 'storeId', 'tableId', 'tableName', 'items', 'estimatedTotal', 'status', 'createdAt'])
+        && data.id is string && isValidId(data.id)
+        && data.storeId == storeId
+        && data.tableId is string && isValidId(data.tableId)
+        && exists(/databases/$(database)/documents/stores/$(storeId)/tables/$(data.tableId))
+        && data.tableName is string && data.tableName.size() >= 1 && data.tableName.size() <= 80
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 50
+        && data.estimatedTotal is number && data.estimatedTotal >= 0
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.createdAt is number;
+    }
+
+    function isValidTimeLog(data, storeId) {
+      return data.keys().hasAll(['id', 'storeId', 'staffId', 'staffName', 'checkIn', 'totalMinutes', 'wageType', 'wageRate', 'estimatedPay', 'createdAt'])
+        && data.id is string && isValidId(data.id)
+        && data.storeId == storeId
+        && data.staffId is string && isValidId(data.staffId)
+        && data.staffName is string && data.staffName.size() >= 1 && data.staffName.size() <= 120
+        && data.checkIn is number
+        && (!('checkOut' in data) || data.checkOut == null || (data.checkOut is number && data.checkOut >= data.checkIn))
+        && data.totalMinutes is number && data.totalMinutes >= 0
+        && data.wageType in ['hourly', 'per_shift']
+        && data.wageRate is number && data.wageRate >= 0
+        && data.estimatedPay is number && data.estimatedPay >= 0
+        && data.createdAt is number;
+    }
+
+    function isActiveStaffOfStore(storeId, data) {
+      return ('staffCredentialHash' in data)
+        && data.staffCredentialHash is string
+        && isValidId(data.staffCredentialHash)
+        && exists(/databases/$(database)/documents/staff_lookup/$(data.staffCredentialHash))
+        && get(/databases/$(database)/documents/staff_lookup/$(data.staffCredentialHash)).data.storeId == storeId
+        && get(/databases/$(database)/documents/staff_lookup/$(data.staffCredentialHash)).data.staffId == data.staffId
+        && get(/databases/$(database)/documents/staff_lookup/$(data.staffCredentialHash)).data.active == true;
+    }
+
+    function isValidFixedCost(data, storeId) {
+      return data.keys().hasAll(['id', 'storeId', 'monthKey', 'name', 'category', 'amount', 'updatedAt'])
+        && data.id is string && isValidId(data.id)
+        && data.storeId == storeId
+        && data.monthKey is string && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.category in ['rent', 'utilities', 'payroll', 'marketing', 'other']
+        && data.amount is number && data.amount >= 0
+        && data.updatedAt is number;
+    }
+
     // Connectivity health-check document
     match /test/connection {
       allow get: if isSignedIn();
@@ -326,6 +375,49 @@ service cloud.firestore {
         allow list: if isStoreOwner(storeId) || isSuperAdmin();
         allow create: if isValidId(logId) && storeExists(storeId) && isValidAuditLog(incoming());
         allow update, delete: if false;
+      }
+
+      // Table QR Self-Order Queue (Guest creates pending orders for valid table; Staff/Owner read & approve/delete)
+      match /qr_orders/{qrOrderId} {
+        allow get: if isValidId(qrOrderId) && storeExists(storeId);
+        allow list: if storeExists(storeId);
+        allow create: if isValidId(qrOrderId)
+          && storeExists(storeId)
+          && isValidQrOrder(incoming(), storeId)
+          && incoming().status == 'pending';
+        allow update: if isValidId(qrOrderId)
+          && storeExists(storeId)
+          && isValidQrOrder(incoming(), storeId)
+          && incoming().storeId == existing().storeId
+          && incoming().createdAt == existing().createdAt;
+        allow delete: if isValidId(qrOrderId) && storeExists(storeId);
+      }
+
+      // Staff Attendance & Time Logs (Active staff scoped to own storeId/staffId via staff_lookup; Owner manages & edits)
+      match /time_logs/{timeLogId} {
+        allow get: if isValidId(timeLogId) && storeExists(storeId);
+        allow list: if storeExists(storeId);
+        allow create: if isValidId(timeLogId)
+          && storeExists(storeId)
+          && isValidTimeLog(incoming(), storeId)
+          && (isStoreOwner(storeId) || isSuperAdmin() || isActiveStaffOfStore(storeId, incoming()));
+        allow update: if isValidId(timeLogId)
+          && storeExists(storeId)
+          && isValidTimeLog(incoming(), storeId)
+          && incoming().storeId == existing().storeId
+          && incoming().staffId == existing().staffId
+          && (isStoreOwner(storeId) || isSuperAdmin() || isActiveStaffOfStore(storeId, incoming()));
+        allow delete: if isValidId(timeLogId) && (isStoreOwner(storeId) || isSuperAdmin());
+      }
+
+      // Monthly Fixed Operating Expenses (OPEX) - Strictly Owner-Only
+      match /fixed_costs/{costId} {
+        allow get: if isValidId(costId) && (isStoreOwner(storeId) || isSuperAdmin());
+        allow list: if isStoreOwner(storeId) || isSuperAdmin();
+        allow create, update: if isValidId(costId)
+          && (isStoreOwner(storeId) || isSuperAdmin())
+          && isValidFixedCost(incoming(), storeId);
+        allow delete: if isValidId(costId) && (isStoreOwner(storeId) || isSuperAdmin());
       }
     }
   }

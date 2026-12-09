@@ -332,6 +332,56 @@
         "createdByEmail": { "type": "string", "maxLength": 160 }
       },
       "required": ["id", "version", "title", "content", "published", "createdAt", "updatedAt"]
+    },
+    "QrOrder": {
+      "title": "QrOrder",
+      "description": "Pending self-order request scanned by table guest QR waiting for staff/owner approval",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "tableId": { "type": "string", "maxLength": 128 },
+        "tableName": { "type": "string", "maxLength": 80 },
+        "items": { "type": "array" },
+        "estimatedTotal": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "storeId", "tableId", "tableName", "items", "estimatedTotal", "status", "createdAt"]
+    },
+    "TimeLog": {
+      "title": "TimeLog",
+      "description": "Staff 1-tap attendance check-in/check-out and estimated shift payroll record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "staffId": { "type": "string", "maxLength": 128 },
+        "staffName": { "type": "string", "maxLength": 120 },
+        "checkIn": { "type": "number" },
+        "checkOut": { "type": ["number", "null"] },
+        "totalMinutes": { "type": "number" },
+        "wageType": { "type": "string", "enum": ["hourly", "per_shift"] },
+        "wageRate": { "type": "number" },
+        "estimatedPay": { "type": "number" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "storeId", "staffId", "staffName", "checkIn", "totalMinutes", "wageType", "wageRate", "estimatedPay", "createdAt"]
+    },
+    "FixedCostItem": {
+      "title": "FixedCostItem",
+      "description": "Monthly fixed operating expense (OPEX) entry for net profit and break-even tracker",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "monthKey": { "type": "string", "maxLength": 7 },
+        "name": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "enum": ["rent", "utilities", "payroll", "marketing", "other"] },
+        "amount": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "storeId", "monthKey", "name", "category", "amount", "updatedAt"]
     }
   },
   "firestore": {
@@ -346,6 +396,9 @@
     "/stores/{storeId}/debts/{debtId}": { "schema": { "$ref": "#/entities/CustomerDebt" }, "description": "Regular customer debt ledger" },
     "/stores/{storeId}/orders/{orderId}": { "schema": { "$ref": "#/entities/Order" }, "description": "Active and paid orders" },
     "/stores/{storeId}/order_items/{orderItemId}": { "schema": { "$ref": "#/entities/OrderItem" }, "description": "Independent order items for concurrent ordering" },
+    "/stores/{storeId}/qr_orders/{qrOrderId}": { "schema": { "$ref": "#/entities/QrOrder" }, "description": "Table QR guest self-order requests awaiting approval" },
+    "/stores/{storeId}/time_logs/{timeLogId}": { "schema": { "$ref": "#/entities/TimeLog" }, "description": "Staff attendance check-in/out logs and shift payroll" },
+    "/stores/{storeId}/fixed_costs/{costId}": { "schema": { "$ref": "#/entities/FixedCostItem" }, "description": "Monthly OPEX fixed cost lines for break-even analysis" },
     "/stores/{storeId}/ingredients/{ingredientId}": { "schema": { "$ref": "#/entities/Ingredient" }, "description": "Inventory ingredients and pricing" },
     "/stores/{storeId}/suppliers/{supplierId}": { "schema": { "$ref": "#/entities/Supplier" }, "description": "Store ingredient suppliers" },
     "/stores/{storeId}/purchase_orders/{poId}": { "schema": { "$ref": "#/entities/PurchaseOrder" }, "description": "Multi-line purchase receipts" },

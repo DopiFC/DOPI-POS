@@ -846,7 +846,7 @@ export function computeStaffSalesLeaderboard(
 export function buildCsvContent(headers: string[], rows: (string | number)[][]): string {
   const escapeCell = (val: string | number) => {
     const str = String(val ?? '');
-    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+    if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
       return `"${str.replace(/"/g, '""')}"`;
     }
     return str;
@@ -855,7 +855,20 @@ export function buildCsvContent(headers: string[], rows: (string | number)[][]):
     headers.map(escapeCell).join(','),
     ...rows.map((r) => r.map(escapeCell).join(',')),
   ];
-  return `\uFEFF${lines.join('\n')}`;
+  return `\uFEFF${lines.join('\r\n')}`;
+}
+
+export function downloadCsvFile(filename: string, csvContent: string): void {
+  const safeContent = csvContent.startsWith('\uFEFF') ? csvContent : `\uFEFF${csvContent}`;
+  const blob = new Blob([safeContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.setAttribute('download', filename.endsWith('.csv') ? filename : `${filename}.csv`);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export interface ShiftSummaryResult {

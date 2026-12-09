@@ -118,9 +118,13 @@ export interface AuthSession {
   storeId: string;
   storeCode?: string;
   staffCredentialHash?: string;
+  wageType?: WageType;
+  wageRate?: number;
   isSuperAdmin: boolean;
   emailVerified?: boolean;
 }
+
+export type WageType = 'hourly' | 'per_shift';
 
 export type TableStatus = 'available' | 'serving' | 'waiting_payment';
 
@@ -172,6 +176,7 @@ export interface MenuItem {
   recipe: RecipeIngredient[];
   isCombo?: boolean;
   comboItems?: ComboComponent[];
+  isPinned?: boolean;
 }
 
 export interface Promotion {
@@ -390,6 +395,8 @@ export interface StaffMember {
   phone: string;
   role: StaffRole;
   active: boolean;
+  wageType?: WageType;
+  wageRate?: number;
   createdAt: number;
 }
 
@@ -430,7 +437,9 @@ export type AuditActionType =
   | 'purchase_order'
   | 'debt_created'
   | 'debt_collected'
-  | 'online_order';
+  | 'online_order'
+  | 'split_bill'
+  | 'qr_order';
 
 export interface AuditLog {
   id: string;
@@ -481,6 +490,84 @@ export interface ToastMessage {
   orderId?: string;
 }
 
+export type QrOrderStatus = 'pending' | 'approved' | 'rejected';
+
+export interface QrOrderItemInput {
+  menuItemId: string;
+  menuItemName: string;
+  category?: string;
+  unit?: string;
+  basePrice: number;
+  quantity: number;
+  size: 'S' | 'M' | 'L';
+  sugar: string;
+  ice: string;
+  toppings: SelectedTopping[];
+  note: string;
+  isDrink: boolean;
+  unitPrice: number;
+  lineTotal: number;
+}
+
+export interface QrOrder {
+  id: string;
+  storeId: string;
+  tableId: string;
+  tableName: string;
+  guestNote?: string;
+  items: QrOrderItemInput[];
+  estimatedTotal: number;
+  status: QrOrderStatus;
+  createdAt: number;
+  processedAt?: number;
+  processedBy?: string;
+  orderId?: string;
+}
+
+export interface GuestStoreMenuData {
+  storeId: string;
+  storeCode?: string;
+  storeName: string;
+  storeAddress?: string;
+  storePhone?: string;
+  tableId: string;
+  tableName: string;
+  menuItems: MenuItem[];
+  toppings?: StoreProfile['toppings'];
+}
+
+export interface TimeLog {
+  id: string;
+  storeId: string;
+  staffId: string;
+  staffName: string;
+  staffRole?: StaffRole;
+  staffCredentialHash?: string;
+  checkIn: number;
+  checkOut: number | null;
+  totalMinutes: number;
+  wageType: WageType;
+  wageRate: number;
+  estimatedPay: number;
+  note?: string;
+  editedByOwner?: boolean;
+  createdAt: number;
+  updatedAt?: number;
+}
+
+export type FixedCostCategory = 'rent' | 'utilities' | 'payroll' | 'marketing' | 'other';
+
+export interface FixedCostItem {
+  id: string;
+  storeId: string;
+  monthKey: string; // YYYY-MM
+  name: string;
+  category: FixedCostCategory;
+  amount: number;
+  note?: string;
+  updatedAt: number;
+}
+
 export interface StoreSnapshot {
   store: StoreProfile;
   tables: DiningTable[];
@@ -497,4 +584,7 @@ export interface StoreSnapshot {
   staff: StaffMember[];
   shifts: CashShift[];
   auditLogs: AuditLog[];
+  qrOrders: QrOrder[];
+  timeLogs: TimeLog[];
+  fixedCosts: FixedCostItem[];
 }

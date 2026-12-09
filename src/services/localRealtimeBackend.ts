@@ -14,6 +14,8 @@ import type {
   CustomerProfile,
   DeliveryCarrier,
   DiningTable,
+  FixedCostItem,
+  GuestStoreMenuData,
   Ingredient,
   LicenseKey,
   MenuItem,
@@ -22,6 +24,7 @@ import type {
   OrderItem,
   Promotion,
   PurchaseOrder,
+  QrOrder,
   RecipeIngredient,
   SalesChannel,
   StaffMember,
@@ -32,6 +35,7 @@ import type {
   Supplier,
   SystemAnnouncement,
   TableStatus,
+  TimeLog,
   UserRole,
 } from '../types/pos';
 import { stripVietnameseAccents } from '../data/recipeSuggestions';
@@ -42,6 +46,7 @@ import {
   computeOrderTotals,
   computePlatformFee,
   computePurchaseOrderTotals,
+  computeRecipeCogs,
   computeShiftSummary,
   computeStockDeductions,
   extendLicenseExpiry,
@@ -61,15 +66,22 @@ import {
   resolveMenuItemPriceForChannel,
   resolveStoreToppings,
 } from '../utils/posMath';
+import {
+  computeShiftDurationMinutes,
+  computeShiftEstimatedPay,
+} from '../utils/posFeatureMath';
 import type {
   AddOrderItemPayload,
   AdjustStockPayload,
   AdminOverviewData,
+  BulkRestockItemPayload,
   CheckoutOrderPayload,
   CollectDebtPayload,
   CreateOnlineOrderPayload,
   CreatePurchaseOrderPayload,
   DopiBackend,
+  SplitAndCheckoutOrderPayload,
+  SubmitGuestQrOrderPayload,
 } from './backendTypes';
 
 const DB_STORAGE_KEY = 'dopi_pos_local_db_v2';
@@ -114,6 +126,10 @@ function normalizeSnapshot(snap: StoreSnapshot): StoreSnapshot {
       loyaltyConfig: resolveLoyaltyConfig(snap.store.loyaltyConfig),
       toppings: resolveStoreToppings(snap.store.toppings),
     },
+    menuItems: (snap.menuItems || []).map((m) => ({
+      ...m,
+      isPinned: Boolean(m.isPinned),
+    })),
     promotions: snap.promotions || [],
     customers: snap.customers || [],
     debts: snap.debts || [],
@@ -133,7 +149,12 @@ function normalizeSnapshot(snap: StoreSnapshot): StoreSnapshot {
     staff: (snap.staff || []).map((s) => ({
       ...s,
       role: normalizeStaffRole(s.role),
+      wageType: s.wageType || 'hourly',
+      wageRate: Math.max(0, Number(s.wageRate) || 0),
     })),
+    qrOrders: snap.qrOrders || [],
+    timeLogs: snap.timeLogs || [],
+    fixedCosts: snap.fixedCosts || [],
   };
 }
 
@@ -268,6 +289,12 @@ class LocalRealtimeBackend implements DopiBackend {
           this.saveSession(null);
           return null;
         }
+        return {
+          ...session,
+          storeCode: storeSnap.store.storeCode,
+          wageType: staffMember.wageType || 'hourly',
+          wageRate: Math.max(0, Number(staffMember.wageRate) || 0),
+        };
       }
       return { ...session, storeCode: storeSnap.store.storeCode };
     } catch {
@@ -339,6 +366,9 @@ class LocalRealtimeBackend implements DopiBackend {
       staff: [],
       shifts: [],
       auditLogs: [],
+      qrOrders: [],
+      timeLogs: [],
+      fixedCosts: [],
     };
 
     this.writeDb(db);
@@ -456,6 +486,8 @@ class LocalRealtimeBackend implements DopiBackend {
       storeId,
       storeCode,
       staffCredentialHash: hashStaffCredential(matched.email, matched.phone, storeId),
+      wageType: matched.wageType || 'hourly',
+      wageRate: Math.max(0, Number(matched.wageRate) || 0),
       isSuperAdmin: false,
     };
     this.saveSession(session);
@@ -498,22 +530,34 @@ class LocalRealtimeBackend implements DopiBackend {
     storeId: string,
     onData: (snapshot: StoreSnapshot) => void,
     _onError?: (err: Error) => void,
-    _role?: UserRole
+    role?: UserRole,
+    staffId?: string
   ): () => void {
+    const wrapped = (rawSnap: StoreSnapshot) => {
+      const cloned = structuredClone(rawSnap);
+      if (role && role !== 'owner' && role !== 'super_admin') {
+        cloned.fixedCosts = [];
+        cloned.timeLogs = staffId
+          ? cloned.timeLogs.filter((t) => t.staffId === staffId)
+          : [];
+      }
+      onData(cloned);
+    };
+
     let set = this.storeListeners.get(storeId);
     if (!set) {
       set = new Set();
       this.storeListeners.set(storeId, set);
     }
-    set.add(onData);
+    set.add(wrapped);
 
     const db = readDb();
     if (db.stores[storeId]) {
-      onData(structuredClone(db.stores[storeId]));
+      wrapped(db.stores[storeId]);
     }
 
     return () => {
-      set?.delete(onData);
+      set?.delete(wrapped);
     };
   }
 
@@ -1705,6 +1749,8 @@ class LocalRealtimeBackend implements DopiBackend {
       role: normalizeStaffRole(member.role),
       email: normalizeEmail(member.email),
       phone: normalizePhone(member.phone),
+      wageType: member.wageType || 'hourly',
+      wageRate: Math.max(0, Number(member.wageRate) || 0),
     };
     const idx = snap.staff.findIndex((s) => s.id === normalized.id);
     if (idx >= 0) snap.staff[idx] = normalized;
@@ -1952,6 +1998,672 @@ class LocalRealtimeBackend implements DopiBackend {
     const db = readDb();
     delete db.announcements[announcementId];
     this.writeDb(db);
+  }
+
+  // =====================================================================
+  // TABLE QR SELF-ORDER (GUEST + APPROVAL)
+  // =====================================================================
+
+  async loadGuestStoreMenu(storeIdentifier: string, tableId: string): Promise<GuestStoreMenuData> {
+    const db = readDb();
+    const rawIdent = storeIdentifier.trim();
+    const normCode = normalizeStoreCode(rawIdent);
+    let snap: StoreSnapshot | undefined = db.stores[rawIdent];
+    if (!snap) {
+      snap = Object.values(db.stores).find(
+        (s) => normalizeStoreCode(s.store.storeCode) === normCode
+      );
+    }
+    if (!snap) {
+      throw new Error('Không tìm thấy thông tin quán từ mã QR này.');
+    }
+    const table = snap.tables.find((t) => t.id === tableId);
+    if (!table) {
+      throw new Error('Bàn này không tồn tại hoặc đã được thay đổi trên hệ thống.');
+    }
+
+    const sanitizedMenu: MenuItem[] = (snap.menuItems || []).map((m) => ({
+      id: m.id,
+      sku: m.sku,
+      name: m.name,
+      category: m.category,
+      unit: m.unit,
+      price: m.price,
+      originalPrice: m.originalPrice,
+      description: m.description,
+      available: m.available,
+      isDrink: m.isDrink,
+      accentColor: m.accentColor,
+      imageUrl: m.imageUrl,
+      recipe: [],
+      isCombo: m.isCombo,
+      isPinned: m.isPinned,
+    }));
+
+    return {
+      storeId: snap.store.id,
+      storeCode: snap.store.storeCode,
+      storeName: snap.store.name,
+      storeAddress: snap.store.address,
+      storePhone: snap.store.phone,
+      tableId: table.id,
+      tableName: table.name,
+      menuItems: sanitizedMenu,
+      toppings: resolveStoreToppings(snap.store.toppings),
+    };
+  }
+
+  async submitGuestQrOrder(payload: SubmitGuestQrOrderPayload): Promise<QrOrder> {
+    const db = readDb();
+    const snap = db.stores[payload.storeId];
+    if (!snap) throw new Error('Không tìm thấy quán.');
+    const table = snap.tables.find((t) => t.id === payload.tableId);
+    if (!table) throw new Error('Bàn không còn tồn tại.');
+    if (!payload.items || payload.items.length === 0) {
+      throw new Error('Vui lòng chọn ít nhất 1 món trước khi gửi.');
+    }
+
+    const menuMap = new Map(snap.menuItems.map((m) => [m.id, m]));
+    const toppingsMap = new Map(resolveStoreToppings(snap.store.toppings).map((t) => [t.id, t]));
+    const cleanItems = payload.items.map((raw) => {
+      const menuItem = menuMap.get(raw.menuItemId);
+      if (!menuItem || !menuItem.available) {
+        throw new Error(`Món "${raw.menuItemName}" hiện đã tạm hết hàng.`);
+      }
+      const cleanToppings = (raw.toppings || [])
+        .map((t) => toppingsMap.get(t.id) || t)
+        .filter((t) => t && t.name);
+      const quantity = Math.max(1, Math.round(raw.quantity || 1));
+      const unitPrice = computeItemUnitPrice(menuItem.price, raw.size, menuItem.isDrink, cleanToppings);
+      return {
+        menuItemId: menuItem.id,
+        menuItemName: menuItem.name,
+        category: menuItem.category,
+        unit: menuItem.unit || (menuItem.isDrink ? 'Ly' : 'Phần'),
+        basePrice: menuItem.price,
+        quantity,
+        size: raw.size,
+        sugar: raw.sugar,
+        ice: raw.ice,
+        toppings: cleanToppings.map((t) => ({ id: t.id, name: t.name, price: t.price })),
+        note: (raw.note || '').trim(),
+        isDrink: menuItem.isDrink,
+        unitPrice,
+        lineTotal: unitPrice * quantity,
+      };
+    });
+
+    const estimatedTotal = cleanItems.reduce((s, it) => s + it.lineTotal, 0);
+    const qrOrder: QrOrder = {
+      id: generateId('qro'),
+      storeId: snap.store.id,
+      tableId: table.id,
+      tableName: table.name,
+      guestNote: (payload.guestNote || '').trim() || undefined,
+      items: cleanItems,
+      estimatedTotal,
+      status: 'pending',
+      createdAt: Date.now(),
+    };
+
+    snap.qrOrders.unshift(qrOrder);
+    this.writeDb(db);
+    return structuredClone(qrOrder);
+  }
+
+  async approveQrOrder(
+    storeId: string,
+    qrOrderId: string,
+    actor: AuthSession
+  ): Promise<{ order: Order; tableName: string; itemCount: number }> {
+    const db = readDb();
+    const snap = db.stores[storeId];
+    if (!snap) throw new Error('Không tìm thấy cửa hàng.');
+    const qrOrder = snap.qrOrders.find((q) => q.id === qrOrderId);
+    if (!qrOrder || qrOrder.status !== 'pending') {
+      throw new Error('Yêu cầu gọi món QR này đã được xử lý trước đó.');
+    }
+    const table = snap.tables.find((t) => t.id === qrOrder.tableId);
+    if (!table) throw new Error('Không tìm thấy bàn tương ứng.');
+
+    const now = Date.now();
+    let order = table.activeOrderId ? snap.orders.find((o) => o.id === table.activeOrderId) : undefined;
+    if (!order || order.status === 'paid' || order.status === 'cancelled') {
+      const defaultChannel: SalesChannel = table.zone === 'Mang về' ? 'takeaway' : 'dine_in';
+      order = {
+        id: generateId('ord'),
+        orderCode: generateOrderCode(),
+        tableId: table.id,
+        tableName: table.name,
+        channel: defaultChannel,
+        platformFeePercent: 0,
+        platformFeeAmount: 0,
+        status: 'open',
+        subtotal: 0,
+        discountType: 'percent',
+        discountValue: 0,
+        discountAmount: 0,
+        vatPercent: 0,
+        vatAmount: 0,
+        totalAmount: 0,
+        totalCogs: 0,
+        paymentMethod: null,
+        cashPaid: 0,
+        transferPaid: 0,
+        changeGiven: 0,
+        createdByName: actor.name,
+        createdAt: now,
+        paidAt: null,
+      };
+      snap.orders.unshift(order);
+      table.activeOrderId = order.id;
+      table.status = 'serving';
+      table.openedAt = table.openedAt || now;
+    }
+
+    const menuMap = new Map(snap.menuItems.map((m) => [m.id, m]));
+    const storeToppings = resolveStoreToppings(snap.store.toppings);
+    const toppingCostMap = new Map(
+      storeToppings.map((tp) => {
+        const ingCost = (tp.recipe || []).reduce((acc, r) => {
+          const ing = snap.ingredients.find((i) => i.id === r.ingredientId);
+          return acc + (ing ? computeIngredientUnitCost(ing) * r.quantity : 0);
+        }, 0);
+        return [tp.id, ingCost];
+      })
+    );
+
+    let totalUnits = 0;
+    for (const qItem of qrOrder.items) {
+      const menuItem = menuMap.get(qItem.menuItemId);
+      const baseCogs = menuItem
+        ? computeRecipeCogs(menuItem, snap.ingredients, snap.menuItems).cogs
+        : 0;
+      const toppingsCogs = (qItem.toppings || []).reduce(
+        (acc, t) => acc + (toppingCostMap.get(t.id) || 0),
+        0
+      );
+      const unitCogs = Math.round((baseCogs + toppingsCogs) * 100) / 100;
+      const unitPrice = menuItem
+        ? resolveMenuItemPriceForChannel(menuItem, order.channel) +
+          (qItem.unitPrice - qItem.basePrice)
+        : qItem.unitPrice;
+
+      totalUnits += qItem.quantity;
+      const orderItem: OrderItem = {
+        id: generateId('item'),
+        orderId: order.id,
+        tableId: table.id,
+        tableName: table.name,
+        menuItemId: qItem.menuItemId,
+        menuItemName: qItem.menuItemName,
+        unit: qItem.unit || (qItem.isDrink ? 'Ly' : 'Phần'),
+        quantity: qItem.quantity,
+        basePrice: qItem.basePrice,
+        unitPrice: Math.max(0, unitPrice),
+        unitCogs,
+        size: qItem.size,
+        sugar: qItem.sugar,
+        ice: qItem.ice,
+        toppings: qItem.toppings || [],
+        note: [qItem.note, qrOrder.guestNote ? `(QR: ${qrOrder.guestNote})` : '']
+          .filter(Boolean)
+          .join(' — '),
+        status: 'active',
+        orderedByName: `Khách QR · Duyệt bởi ${actor.name}`,
+        orderedByRole: actor.role,
+        orderedAt: now,
+        updatedAt: now,
+      };
+      snap.orderItems.push(orderItem);
+    }
+
+    this.recomputeOrderInPlace(snap, order.id);
+    qrOrder.status = 'approved';
+    qrOrder.processedAt = now;
+    qrOrder.processedBy = actor.name;
+    qrOrder.orderId = order.id;
+
+    snap.auditLogs.unshift({
+      id: generateId('log'),
+      action: 'qr_order',
+      actorName: actor.name,
+      actorRole: actor.role,
+      details: `Duyệt đơn QR tại ${table.name} (${totalUnits} món — Đơn ${order.orderCode})`,
+      amountImpact: qrOrder.estimatedTotal,
+      createdAt: now,
+    });
+
+    this.writeDb(db);
+    return {
+      order: structuredClone(order),
+      tableName: table.name,
+      itemCount: totalUnits,
+    };
+  }
+
+  async rejectQrOrder(storeId: string, qrOrderId: string, actor: AuthSession): Promise<void> {
+    const db = readDb();
+    const snap = db.stores[storeId];
+    if (!snap) return;
+    const qrOrder = snap.qrOrders.find((q) => q.id === qrOrderId);
+    if (!qrOrder) return;
+    snap.qrOrders = snap.qrOrders.filter((q) => q.id !== qrOrderId);
+    snap.auditLogs.unshift({
+      id: generateId('log'),
+      action: 'qr_order',
+      actorName: actor.name,
+      actorRole: actor.role,
+      details: `Từ chối / hủy yêu cầu gọi món QR tại ${qrOrder.tableName} (~${qrOrder.estimatedTotal.toLocaleString('vi-VN')}đ)`,
+      amountImpact: 0,
+      createdAt: Date.now(),
+    });
+    this.writeDb(db);
+  }
+
+  // =====================================================================
+  // STAFF ATTENDANCE & PAYROLL TIME LOGS
+  // =====================================================================
+
+  async checkInStaff(storeId: string, actor: AuthSession): Promise<TimeLog> {
+    const db = readDb();
+    const snap = db.stores[storeId];
+    if (!snap) throw new Error('Không tìm thấy cửa hàng.');
+
+    const existingOpen = snap.timeLogs.find(
+      (t) => t.staffId === actor.uid && t.checkOut === null
+    );
+    if (existingOpen) {
+      return structuredClone(existingOpen);
+    }
+
+    const member = snap.staff.find((s) => s.id === actor.uid);
+    const now = Date.now();
+    const log: TimeLog = {
+      id: generateId('tlog'),
+      storeId,
+      staffId: actor.uid,
+      staffName: member?.name || actor.name,
+      staffRole: member?.role || (actor.role === 'cashier' ? 'cashier' : 'order'),
+      staffCredentialHash: actor.staffCredentialHash,
+      checkIn: now,
+      checkOut: null,
+      totalMinutes: 0,
+      wageType: member?.wageType || actor.wageType || 'hourly',
+      wageRate: Math.max(0, Number(member?.wageRate ?? actor.wageRate ?? 0)),
+      estimatedPay: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    snap.timeLogs.unshift(log);
+    this.writeDb(db);
+    return structuredClone(log);
+  }
+
+  async checkOutStaff(storeId: string, timeLogId: string, actor: AuthSession): Promise<TimeLog> {
+    const db = readDb();
+    const snap = db.stores[storeId];
+    if (!snap) throw new Error('Không tìm thấy cửa hàng.');
+    const log = snap.timeLogs.find((t) => t.id === timeLogId);
+    if (!log) throw new Error('Không tìm thấy phiên chấm công đang mở.');
+    if (log.checkOut !== null) return structuredClone(log);
+
+    const member = snap.staff.find((s) => s.id === log.staffId);
+    const now = Date.now();
+    const wageType = member?.wageType || log.wageType || actor.wageType || 'hourly';
+    const wageRate = Math.max(
+      0,
+      Number(member?.wageRate ?? log.wageRate ?? actor.wageRate ?? 0)
+    );
+    const totalMinutes = computeShiftDurationMinutes(log.checkIn, now);
+    const estimatedPay = computeShiftEstimatedPay(totalMinutes, wageType, wageRate);
+
+    log.checkOut = now;
+    log.totalMinutes = totalMinutes;
+    log.wageType = wageType;
+    log.wageRate = wageRate;
+    log.estimatedPay = estimatedPay;
+    log.updatedAt = now;
+
+    this.writeDb(db);
+    return structuredClone(log);
+  }
+
+  async saveTimeLog(storeId: string, log: TimeLog, actor: AuthSession): Promise<TimeLog> {
+    const db = readDb();
+    const snap = db.stores[storeId];
+    if (!snap) throw new Error('Không tìm thấy cửa hàng.');
+
+    const now = Date.now();
+    const member = snap.staff.find((s) => s.id === log.staffId);
+    const wageType = log.wageType || member?.wageType || 'hourly';
+    const wageRate = Math.max(0, Number(log.wageRate ?? member?.wageRate ?? 0));
+    const totalMinutes =
+      log.checkOut !== null
+        ? computeShiftDurationMinutes(log.checkIn, log.checkOut)
+        : 0;
+    const estimatedPay =
+      log.checkOut !== null
+        ? computeShiftEstimatedPay(totalMinutes, wageType, wageRate)
+        : 0;
+
+    const clean: TimeLog = {
+      ...log,
+      id: log.id || generateId('tlog'),
+      storeId,
+      staffName: log.staffName || member?.name || 'Nhân viên',
+      staffRole: log.staffRole || member?.role,
+      wageType,
+      wageRate,
+      totalMinutes,
+      estimatedPay,
+      editedByOwner: actor.role === 'owner' || actor.role === 'super_admin',
+      createdAt: log.createdAt || now,
+      updatedAt: now,
+    };
+
+    const idx = snap.timeLogs.findIndex((t) => t.id === clean.id);
+    if (idx >= 0) snap.timeLogs[idx] = clean;
+    else snap.timeLogs.unshift(clean);
+
+    this.writeDb(db);
+    return structuredClone(clean);
+  }
+
+  async deleteTimeLog(storeId: string, timeLogId: string): Promise<void> {
+    const db = readDb();
+    const snap = db.stores[storeId];
+    if (!snap) return;
+    snap.timeLogs = snap.timeLogs.filter((t) => t.id !== timeLogId);
+    this.writeDb(db);
+  }
+
+  // =====================================================================
+  // MONTHLY FIXED COSTS (OPEX)
+  // =====================================================================
+
+  async saveFixedCostsForMonth(
+    storeId: string,
+    monthKey: string,
+    items: FixedCostItem[]
+  ): Promise<void> {
+    const db = readDb();
+    const snap = db.stores[storeId];
+    if (!snap) return;
+    const now = Date.now();
+    const normalized = items.map((c) => ({
+      ...c,
+      id: c.id || generateId('opex'),
+      storeId,
+      monthKey,
+      amount: Math.max(0, Math.round(Number(c.amount) || 0)),
+      updatedAt: now,
+    }));
+    snap.fixedCosts = [
+      ...snap.fixedCosts.filter((c) => c.monthKey !== monthKey),
+      ...normalized,
+    ];
+    this.writeDb(db);
+  }
+
+  // =====================================================================
+  // SPLIT BILL, QUICK-PIN BEST SELLERS, BULK RESTOCK
+  // =====================================================================
+
+  async splitAndCheckoutOrder(
+    storeId: string,
+    payload: SplitAndCheckoutOrderPayload
+  ): Promise<Order> {
+    const db = readDb();
+    const snap = db.stores[storeId];
+    if (!snap) throw new Error('Không tìm thấy cửa hàng.');
+
+    const origOrder = snap.orders.find((o) => o.id === payload.orderId);
+    if (!origOrder) throw new Error('Không tìm thấy hóa đơn gốc để tách.');
+
+    const splitOrderId = generateId('ord');
+    const splitOrderCode = generateOrderCode();
+    const now = Date.now();
+    const splitItems: OrderItem[] = [];
+    let splitUnits = 0;
+
+    for (const sel of payload.selections) {
+      const splitQty = Math.max(0, Math.round(sel.quantity || 0));
+      if (splitQty <= 0) continue;
+
+      const origItem = snap.orderItems.find(
+        (i) => i.id === sel.orderItemId && i.orderId === origOrder.id && !isItemCancelled(i)
+      );
+      if (!origItem) continue;
+
+      const effectiveQty = Math.min(origItem.quantity, splitQty);
+      if (effectiveQty <= 0) continue;
+      splitUnits += effectiveQty;
+
+      if (effectiveQty >= origItem.quantity) {
+        origItem.orderId = splitOrderId;
+        origItem.updatedAt = now;
+        splitItems.push(origItem);
+      } else {
+        origItem.quantity -= effectiveQty;
+        origItem.updatedAt = now;
+        const cloned: OrderItem = {
+          ...structuredClone(origItem),
+          id: generateId('item'),
+          orderId: splitOrderId,
+          quantity: effectiveQty,
+          updatedAt: now,
+        };
+        snap.orderItems.push(cloned);
+        splitItems.push(cloned);
+      }
+    }
+
+    if (splitItems.length === 0) {
+      throw new Error('Vui lòng chọn ít nhất 1 món để tách thanh toán.');
+    }
+
+    const totals = computeOrderTotals({
+      items: splitItems,
+      discountType: 'amount',
+      discountValue: 0,
+      vatPercent: payload.vatPercent,
+      pointsDiscount: 0,
+      platformFeePercent: payload.platformFeePercent,
+    });
+
+    const splitOrder: Order = {
+      id: splitOrderId,
+      orderCode: splitOrderCode,
+      tableId: origOrder.tableId,
+      tableName: `${origOrder.tableName} (Tách đơn)`,
+      channel: payload.channel,
+      platformFeePercent: payload.platformFeePercent,
+      platformFeeAmount: totals.platformFeeAmount,
+      status: 'paid',
+      subtotal: totals.subtotal,
+      discountType: 'amount',
+      discountValue: 0,
+      discountAmount: 0,
+      orderNote: [
+        `Tách từ đơn ${origOrder.orderCode}`,
+        payload.orderNote?.trim() || '',
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      orderType: 'pos',
+      vatPercent: payload.vatPercent,
+      vatAmount: totals.vatAmount,
+      totalAmount: totals.totalAmount,
+      totalCogs: totals.totalCogs,
+      paymentMethod: payload.paymentMethod,
+      cashPaid: payload.cashPaid,
+      transferPaid: payload.transferPaid,
+      changeGiven: payload.changeGiven,
+      createdByName: payload.actor.name,
+      paidByName: payload.actor.name,
+      createdAt: now,
+      paidAt: now,
+    };
+
+    snap.orders.unshift(splitOrder);
+
+    // Recompute bàn gốc (nếu không còn món active nào thì đóng bàn, ngược lại giữ nguyên bàn đang phục vụ)
+    const remainingActive = snap.orderItems.filter(
+      (it) => it.orderId === origOrder.id && !isItemCancelled(it)
+    );
+    if (remainingActive.length === 0) {
+      origOrder.status = 'cancelled';
+      const table = snap.tables.find((t) => t.id === payload.tableId);
+      if (table && table.activeOrderId === origOrder.id) {
+        table.status = 'available';
+        table.activeOrderId = null;
+        table.openedAt = null;
+      }
+    } else {
+      this.recomputeOrderInPlace(snap, origOrder.id);
+    }
+
+    // Trừ kho nguyên liệu tương ứng với các món đã tách thanh toán
+    const storeToppings = resolveStoreToppings(snap.store.toppings);
+    const deductions = computeStockDeductions(splitItems, snap.menuItems, storeToppings);
+    for (const ing of snap.ingredients) {
+      const used = deductions[ing.id];
+      if (used && used > 0) {
+        const prev = ing.currentStock;
+        const nextStock = Math.max(0, Math.round((prev - used) * 100) / 100);
+        ing.currentStock = nextStock;
+        snap.stockMovements.unshift({
+          id: generateId('mov'),
+          ingredientId: ing.id,
+          ingredientName: ing.name,
+          baseUnit: ing.baseUnit,
+          type: 'sale',
+          deltaBaseQty: -Math.round(used * 100) / 100,
+          previousStock: prev,
+          newStock: nextStock,
+          unitCostAtTime: Math.round(computeIngredientUnitCost(ing) * 100) / 100,
+          referenceCode: splitOrder.orderCode,
+          note: `Tách đơn xuất bán ${origOrder.tableName}`,
+          actorName: payload.actor.name,
+          createdAt: now,
+        });
+      }
+    }
+
+    const openShift = snap.shifts.find((s) => s.status === 'open');
+    if (openShift) {
+      const netCash = Math.max(0, payload.cashPaid - payload.changeGiven);
+      openShift.cashSales += netCash;
+      openShift.transferSales += payload.transferPaid;
+    }
+
+    snap.auditLogs.unshift({
+      id: generateId('log'),
+      action: 'split_bill',
+      actorName: payload.actor.name,
+      actorRole: payload.actor.role,
+      details: `Tách ${splitUnits} phần từ ${origOrder.orderCode} (${origOrder.tableName}) -> Hóa đơn ${splitOrder.orderCode} (${totals.totalAmount.toLocaleString('vi-VN')}đ)`,
+      amountImpact: totals.totalAmount,
+      createdAt: now,
+    });
+
+    this.writeDb(db);
+    return structuredClone(splitOrder);
+  }
+
+  async toggleMenuPin(storeId: string, itemId: string, isPinned: boolean): Promise<void> {
+    const db = readDb();
+    const snap = db.stores[storeId];
+    if (!snap) return;
+    if (isPinned) {
+      const pinnedCount = snap.menuItems.filter((m) => m.isPinned && m.id !== itemId).length;
+      if (pinnedCount >= 8) {
+        throw new Error('Chỉ ghim tối đa 8 món bán chạy để hiển thị gọn trên POS.');
+      }
+    }
+    const target = snap.menuItems.find((m) => m.id === itemId);
+    if (target) {
+      target.isPinned = isPinned;
+    }
+    this.writeDb(db);
+  }
+
+  async bulkRestockIngredients(
+    storeId: string,
+    items: BulkRestockItemPayload[],
+    actorName: string,
+    deductFromOpenShift = false
+  ): Promise<number> {
+    const db = readDb();
+    const snap = db.stores[storeId];
+    if (!snap) return 0;
+
+    const now = Date.now();
+    let updatedCount = 0;
+    let totalSpent = 0;
+
+    for (const row of items) {
+      const qtyPurchase = Number(row.quantityPurchaseUnit || 0);
+      if (qtyPurchase <= 0) continue;
+      const ing = snap.ingredients.find((i) => i.id === row.ingredientId);
+      if (!ing) continue;
+
+      const unitPrice = Math.max(0, Number(row.unitPrice ?? ing.lastImportPrice ?? 0));
+      const prev = ing.currentStock;
+      const addedBase = Math.round(qtyPurchase * ing.conversionRate * 100) / 100;
+      const nextStock = Math.round((prev + addedBase) * 100) / 100;
+
+      ing.currentStock = nextStock;
+      if (unitPrice > 0) ing.lastImportPrice = unitPrice;
+      ing.history.unshift({
+        id: generateId('imp'),
+        quantityPurchaseUnit: qtyPurchase,
+        importPrice: unitPrice,
+        note: 'Nhập kho nhanh từ Phiếu đi chợ',
+        createdAt: now,
+        actorName,
+      });
+
+      snap.stockMovements.unshift({
+        id: generateId('mov'),
+        ingredientId: ing.id,
+        ingredientName: ing.name,
+        baseUnit: ing.baseUnit,
+        type: 'import',
+        deltaBaseQty: addedBase,
+        previousStock: prev,
+        newStock: nextStock,
+        unitCostAtTime:
+          ing.conversionRate > 0
+            ? Math.round((unitPrice / ing.conversionRate) * 100) / 100
+            : 0,
+        referenceCode: 'DI-CHO',
+        note: 'Nhập kho nhanh từ Phiếu đi chợ',
+        actorName,
+        createdAt: now,
+      });
+
+      updatedCount += 1;
+      totalSpent += Math.round(qtyPurchase * unitPrice);
+    }
+
+    if (deductFromOpenShift && totalSpent > 0) {
+      const openShift = snap.shifts.find((s) => s.status === 'open');
+      if (openShift) {
+        openShift.vouchers.unshift({
+          id: generateId('vch'),
+          type: 'out',
+          amount: totalSpent,
+          reason: `Chi tiền đi chợ nhập nhanh ${updatedCount} nguyên liệu`,
+          createdByName: actorName,
+          createdAt: now,
+        });
+      }
+    }
+
+    this.writeDb(db);
+    return updatedCount;
   }
 }
 

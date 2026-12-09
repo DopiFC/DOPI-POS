@@ -1,8 +1,8 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { Banknote, BookOpen, CheckCircle2, QrCode, Search, UserCheck, X } from 'lucide-react';
+import { Banknote, BookOpen, CheckCircle2, Download, QrCode, Search, UserCheck, X } from 'lucide-react';
 import { dopiBackend } from '../services/backend';
 import type { AuthSession, CustomerDebt, StoreSnapshot } from '../types/pos';
-import { formatDateTime, formatVnd } from '../utils/posMath';
+import { buildCsvContent, downloadCsvFile, formatDateTime, formatVnd } from '../utils/posMath';
 
 interface DebtsViewProps {
   snapshot: StoreSnapshot;
@@ -172,15 +172,56 @@ export function DebtsView({ snapshot, session, onNotify }: DebtsViewProps) {
           ))}
         </div>
 
-        <div className="relative w-full sm:w-72">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Tìm tên khách, SĐT, mã đơn..."
-            className="w-full h-10 pl-9 pr-3 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
-          />
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          <div className="relative flex-1 sm:w-64">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Tìm tên khách, SĐT, mã đơn..."
+              className="w-full h-10 pl-9 pr-3 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const headers = [
+                'Mã đơn',
+                'Bàn / Kênh',
+                'Tên khách hàng',
+                'Số điện thoại',
+                'Tổng ghi nợ (VNĐ)',
+                'Đã thu (VNĐ)',
+                'Còn phải thu (VNĐ)',
+                'Trạng thái',
+                'Ngày ghi nợ',
+                'Ghi chú',
+              ];
+              const rows = filteredDebts.map((d) => {
+                const remaining = Math.max(0, d.amount - (d.paidAmount || 0));
+                return [
+                  d.orderCode,
+                  d.tableName,
+                  d.customerName,
+                  d.customerPhone,
+                  d.amount,
+                  d.paidAmount || 0,
+                  remaining,
+                  d.status === 'paid' || remaining <= 0 ? 'Đã thu hết' : 'Đang nợ',
+                  formatDateTime(d.createdAt),
+                  d.note || '',
+                ];
+              });
+              const csv = buildCsvContent(headers, rows);
+              downloadCsvFile(`cong-no-${snapshot.store.storeCode || 'dopi'}.csv`, csv);
+              onNotify('success', `Đã xuất ${filteredDebts.length} khoản công nợ ra Excel (.csv)`);
+            }}
+            className="h-10 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <Download className="w-4 h-4" aria-hidden="true" />
+            <span>Xuất Excel (.csv)</span>
+          </button>
         </div>
       </div>
 

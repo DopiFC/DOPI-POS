@@ -19,16 +19,27 @@ import {
   computePeakHourBuckets,
   computePeriodRevenueSeries,
   computeStaffSalesLeaderboard,
+  downloadCsvFile,
   formatCompactVnd,
   formatDateTime,
   formatVnd,
   getSalesChannelLabel,
   isItemCancelled,
 } from '../utils/posMath';
+import {
+  computeMonthlyProfitAndBreakEven,
+  getMonthKeyFromTimestamp,
+} from '../utils/posFeatureMath';
+import { FixedCostsCard } from './FixedCostsCard';
 import { ThermalReceiptModal } from './ThermalReceipt';
 
 interface ReportsAuditViewProps {
   snapshot: StoreSnapshot;
+  onNotify?: (
+    kind: 'success' | 'info' | 'warning' | 'error' | 'order',
+    title: string,
+    description?: string
+  ) => void;
 }
 
 const AUDIT_LABELS: Record<AuditActionType, string> = {
@@ -43,6 +54,8 @@ const AUDIT_LABELS: Record<AuditActionType, string> = {
   debt_created: 'Ghi nợ khách quen',
   debt_collected: 'Thu tiền công nợ',
   online_order: 'Cập nhật đơn Online',
+  split_bill: 'Tách đơn thanh toán',
+  qr_order: 'Duyệt / hủy đơn QR tại bàn',
 };
 
 function toDateInputValue(d: Date): string {
@@ -52,20 +65,11 @@ function toDateInputValue(d: Date): string {
   return `${y}-${m}-${day}`;
 }
 
-function triggerCsvDownload(filename: string, content: string) {
-  const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
-export function ReportsAuditView({ snapshot }: ReportsAuditViewProps) {
+export function ReportsAuditView({ snapshot, onNotify }: ReportsAuditViewProps) {
   const [period, setPeriod] = useState<'today' | 'yesterday' | '7d' | 'month' | 'custom'>('today');
   const [customFrom, setCustomFrom] = useState(() => toDateInputValue(new Date(Date.now() - 6 * 86400000)));
   const [customTo, setCustomTo] = useState(() => toDateInputValue(new Date()));
+  const [opexMonthKey, setOpexMonthKey] = useState(() => getMonthKeyFromTimestamp(Date.now()));
 
   // Invoice table filters & reprint modal
   const [invoiceSearch, setInvoiceSearch] = useState('');
@@ -188,6 +192,36 @@ export function ReportsAuditView({ snapshot }: ReportsAuditViewProps) {
     };
   }, [snapshot.orders, snapshot.orderItems, snapshot.shifts, snapshot.purchaseOrders, snapshot.menuItems, rangeBounds]);
 
+  const monthlyBreakEven = useMemo(() => {
+    const paidInMonth = snapshot.orders.filter(
+      (o) =>
+        o.status === 'paid' &&
+        getMonthKeyFromTimestamp(o.paidAt || o.createdAt) === opexMonthKey
+    );
+    const netRevenue = paidInMonth.reduce((s, o) => s + o.totalAmount, 0);
+    const cogs = paidInMonth.reduce((s, o) => s + o.totalCogs, 0);
+    const platformFees = paidInMonth.reduce((s, o) => s + (o.platformFeeAmount || 0), 0);
+    let nonSalesOutflows = 0;
+    for (const shift of snapshot.shifts) {
+      for (const v of shift.vouchers) {
+        if (v.type === 'out' && getMonthKeyFromTimestamp(v.createdAt) === opexMonthKey) {
+          nonSalesOutflows += v.amount;
+        }
+      }
+    }
+    const totalFixedCosts = (snapshot.fixedCosts || [])
+      .filter((c) => c.monthKey === opexMonthKey)
+      .reduce((s, c) => s + Math.max(0, Number(c.amount) || 0), 0);
+
+    return computeMonthlyProfitAndBreakEven({
+      netRevenue,
+      cogs,
+      platformFees,
+      nonSalesOutflows,
+      totalFixedCosts,
+    });
+  }, [snapshot.orders, snapshot.shifts, snapshot.fixedCosts, opexMonthKey]);
+
   const filteredInvoices = useMemo(() => {
     const q = invoiceSearch.trim().toLowerCase();
     return metrics.paidOrders.filter((o) => {
@@ -222,18 +256,18 @@ export function ReportsAuditView({ snapshot }: ReportsAuditViewProps) {
 
   function handleExportInvoicesCsv() {
     const headers = [
-      'Ma don',
-      'Ban',
-      'Kenh ban',
-      'Nhan vien',
-      'Phuong thuc',
-      'Tam tinh',
-      'Giam gia',
-      'VAT',
-      'Doanh thu tong',
-      'Chiet khau san',
-      'Gia von COGS',
-      'Thoi gian thanh toan',
+      'Mã đơn',
+      'Bàn / Kênh',
+      'Kênh bán',
+      'Nhân viên',
+      'Phương thức thanh toán',
+      'Tạm tính (VNĐ)',
+      'Giảm giá (VNĐ)',
+      'VAT (VNĐ)',
+      'Doanh thu thuần (VNĐ)',
+      'Chiết khấu sàn (VNĐ)',
+      'Giá vốn COGS (VNĐ)',
+      'Thời gian thanh toán',
     ];
     const rows = filteredInvoices.map((o) => [
       o.orderCode,
@@ -241,12 +275,12 @@ export function ReportsAuditView({ snapshot }: ReportsAuditViewProps) {
       getSalesChannelLabel(o.channel),
       o.createdByName || o.paidByName || '',
       o.paymentMethod === 'cash'
-        ? 'Tien mat'
+        ? 'Tiền mặt'
         : o.paymentMethod === 'transfer'
           ? 'VietQR'
           : o.paymentMethod === 'debt'
-            ? 'Ghi no'
-            : 'Ket hop',
+            ? 'Ghi nợ'
+            : 'Kết hợp',
       o.subtotal,
       o.discountAmount + (o.pointsDiscount || 0),
       o.vatAmount,
@@ -255,11 +289,15 @@ export function ReportsAuditView({ snapshot }: ReportsAuditViewProps) {
       o.totalCogs,
       formatDateTime(o.paidAt || o.createdAt),
     ]);
-    triggerCsvDownload(`doanh-thu-hoa-don-${new Date().toISOString().slice(0, 10)}.csv`, buildCsvContent(headers, rows));
+    downloadCsvFile(
+      `doanh-thu-don-hang-${new Date().toISOString().slice(0, 10)}.csv`,
+      buildCsvContent(headers, rows)
+    );
+    onNotify?.('success', `Đã xuất ${filteredInvoices.length} đơn hàng ra Excel (.csv)`);
   }
 
   function handleExportAuditCsv() {
-    const headers = ['Thoi gian', 'Hanh dong', 'Nguoi thuc hien', 'Chi tiet', 'Anh huong tien'];
+    const headers = ['Thời gian', 'Hành động', 'Người thực hiện', 'Chi tiết', 'Ảnh hưởng tiền (VNĐ)'];
     const rows = filteredLogs.map((l) => [
       formatDateTime(l.createdAt),
       AUDIT_LABELS[l.action],
@@ -267,7 +305,11 @@ export function ReportsAuditView({ snapshot }: ReportsAuditViewProps) {
       l.details,
       l.amountImpact,
     ]);
-    triggerCsvDownload(`audit-log-${new Date().toISOString().slice(0, 10)}.csv`, buildCsvContent(headers, rows));
+    downloadCsvFile(
+      `nhat-ky-kiem-soat-${new Date().toISOString().slice(0, 10)}.csv`,
+      buildCsvContent(headers, rows)
+    );
+    onNotify?.('success', 'Đã xuất Nhật ký kiểm soát ra Excel (.csv)');
   }
 
   return (
@@ -375,11 +417,115 @@ export function ReportsAuditView({ snapshot }: ReportsAuditViewProps) {
         </div>
 
         <div className="bg-[#0F172A] text-white rounded-xl p-4 shadow-[0_1px_2px_rgba(15,23,42,0.08)]">
-          <p className="text-xs font-medium text-slate-300">Lợi nhuận thực nhận</p>
+          <p className="text-xs font-medium text-slate-300">Lãi gộp thực tế (kỳ lọc)</p>
           <p className="mt-2 text-lg sm:text-xl font-bold font-mono tabular-nums text-emerald-400">
             {formatVnd(metrics.netProfit)}
           </p>
-          <p className="mt-1 text-[11px] text-slate-400">DT − Phí sàn − COGS − Chi</p>
+          <p className="mt-1 text-[11px] text-slate-400">DT − COGS − Phí sàn − Chi ngoài</p>
+        </div>
+      </div>
+
+      {/* Break-Even Tracker & Monthly Net Profit (Tháng OPEX) */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        <div className="xl:col-span-5 rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-2xs flex flex-col justify-between space-y-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  Điểm hòa vốn tháng {opexMonthKey}
+                </p>
+                <h3 className="text-base sm:text-lg font-extrabold text-slate-900 mt-0.5 tabular-nums">
+                  Đã đạt{' '}
+                  <span
+                    className={
+                      monthlyBreakEven.isBreakEven ? 'text-[#059669]' : 'text-[#2563EB]'
+                    }
+                  >
+                    {monthlyBreakEven.breakEvenPercent}%
+                  </span>{' '}
+                  điểm hòa vốn tháng này
+                </h3>
+              </div>
+              <span
+                className={`shrink-0 px-2.5 py-1 rounded-full text-xs font-bold ${
+                  monthlyBreakEven.isBreakEven
+                    ? 'bg-emerald-50 text-[#059669] border border-emerald-200'
+                    : 'bg-blue-50 text-[#2563EB] border border-blue-200'
+                }`}
+              >
+                {monthlyBreakEven.isBreakEven ? 'Đã hòa vốn' : 'Đang tích lũy'}
+              </span>
+            </div>
+
+            {/* Fintech Minimal Progress Bar */}
+            <div className="w-full h-3.5 rounded-full bg-slate-100 overflow-hidden border border-slate-200/60">
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${
+                  monthlyBreakEven.isBreakEven ? 'bg-[#059669]' : 'bg-[#2563EB]'
+                }`}
+                style={{ width: `${monthlyBreakEven.progressBarPercent}%` }}
+              />
+            </div>
+
+            {monthlyBreakEven.isBreakEven ? (
+              <p className="text-xs sm:text-sm font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 tabular-nums">
+                🎉 Đã vượt mốc hòa vốn! Lợi nhuận ròng thực đang dương{' '}
+                <strong>+{formatVnd(monthlyBreakEven.surplusProfit)}</strong>.
+              </p>
+            ) : (
+              <p className="text-xs sm:text-sm font-medium text-blue-800 bg-blue-50 border border-blue-200 rounded-xl px-3 py-2 tabular-nums">
+                {monthlyBreakEven.additionalRevenueNeeded !== null ? (
+                  <>
+                    Cần bán thêm khoảng{' '}
+                    <strong>{formatVnd(monthlyBreakEven.additionalRevenueNeeded)}</strong> doanh thu
+                    (tương đương thiếu <strong>{formatVnd(monthlyBreakEven.profitGapToBreakEven)}</strong>{' '}
+                    lãi gộp) để hòa vốn tháng này.
+                  </>
+                ) : (
+                  <>
+                    Còn thiếu{' '}
+                    <strong>{formatVnd(monthlyBreakEven.profitGapToBreakEven)}</strong> lãi gộp thực
+                    để bù đủ chi phí cố định tháng này.
+                  </>
+                )}
+              </p>
+            )}
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 pt-3 border-t border-slate-100 text-xs">
+            <div>
+              <p className="text-slate-500">Lãi gộp thực tế</p>
+              <p className="font-bold text-slate-900 tabular-nums mt-0.5">
+                {formatVnd(monthlyBreakEven.grossProfitReal)}
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-500">Chi phí cố định</p>
+              <p className="font-bold text-amber-700 tabular-nums mt-0.5">
+                {formatVnd(monthlyBreakEven.totalFixedCosts)}
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-500">Lợi nhuận ròng thực</p>
+              <p
+                className={`font-extrabold tabular-nums mt-0.5 ${
+                  monthlyBreakEven.netProfitReal >= 0 ? 'text-[#059669]' : 'text-[#E11D48]'
+                }`}
+              >
+                {monthlyBreakEven.netProfitReal >= 0 ? '+' : ''}
+                {formatVnd(monthlyBreakEven.netProfitReal)}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="xl:col-span-7">
+          <FixedCostsCard
+            snapshot={snapshot}
+            monthKey={opexMonthKey}
+            onMonthKeyChange={setOpexMonthKey}
+            onNotify={(type, msg) => onNotify?.(type, msg)}
+          />
         </div>
       </div>
 
@@ -715,7 +861,7 @@ export function ReportsAuditView({ snapshot }: ReportsAuditViewProps) {
               className="h-9 px-3 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5"
             >
               <Download className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Xuất CSV</span>
+              <span>Xuất Excel (.csv)</span>
             </button>
           </div>
         </div>
@@ -849,7 +995,7 @@ export function ReportsAuditView({ snapshot }: ReportsAuditViewProps) {
               className="h-8 px-3 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1"
             >
               <Download className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Xuất CSV</span>
+              <span>Xuất Excel (.csv)</span>
             </button>
           </div>
         </div>

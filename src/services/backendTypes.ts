@@ -7,6 +7,8 @@ import type {
   CustomerProfile,
   DeliveryCarrier,
   DiningTable,
+  FixedCostItem,
+  GuestStoreMenuData,
   Ingredient,
   LicenseKey,
   MenuItem,
@@ -18,6 +20,8 @@ import type {
   Promotion,
   PurchaseOrder,
   PurchaseOrderLine,
+  QrOrder,
+  QrOrderItemInput,
   RecipeIngredient,
   SalesChannel,
   SelectedTopping,
@@ -27,6 +31,7 @@ import type {
   Supplier,
   SystemAnnouncement,
   TableStatus,
+  TimeLog,
   UserRole,
 } from '../types/pos';
 
@@ -122,6 +127,40 @@ export interface AdjustStockPayload {
   actor: AuthSession;
 }
 
+export interface SubmitGuestQrOrderPayload {
+  storeId: string;
+  tableId: string;
+  tableName: string;
+  guestNote?: string;
+  items: QrOrderItemInput[];
+}
+
+export interface SplitBillSelection {
+  orderItemId: string;
+  quantity: number;
+}
+
+export interface SplitAndCheckoutOrderPayload {
+  orderId: string;
+  tableId: string;
+  selections: SplitBillSelection[];
+  channel: SalesChannel;
+  platformFeePercent: number;
+  vatPercent: number;
+  paymentMethod: 'cash' | 'transfer' | 'mixed';
+  cashPaid: number;
+  transferPaid: number;
+  changeGiven: number;
+  orderNote?: string;
+  actor: AuthSession;
+}
+
+export interface BulkRestockItemPayload {
+  ingredientId: string;
+  quantityPurchaseUnit: number;
+  unitPrice: number;
+}
+
 export interface AdminOverviewData {
   keys: LicenseKey[];
   stores: StoreProfile[];
@@ -146,7 +185,8 @@ export interface DopiBackend {
     storeId: string,
     onData: (snapshot: StoreSnapshot) => void,
     onError?: (err: Error) => void,
-    role?: UserRole
+    role?: UserRole,
+    staffId?: string
   ): () => void;
 
   // Store settings
@@ -256,4 +296,33 @@ export interface DopiBackend {
     payload: Omit<SystemAnnouncement, 'id' | 'createdAt' | 'updatedAt'> & { id?: string; createdAt?: number }
   ): Promise<SystemAnnouncement>;
   deleteAnnouncement(announcementId: string): Promise<void>;
+
+  // Table QR Self-Order (Guest + Staff/Owner Approval)
+  loadGuestStoreMenu(storeIdentifier: string, tableId: string): Promise<GuestStoreMenuData>;
+  submitGuestQrOrder(payload: SubmitGuestQrOrderPayload): Promise<QrOrder>;
+  approveQrOrder(
+    storeId: string,
+    qrOrderId: string,
+    actor: AuthSession
+  ): Promise<{ order: Order; tableName: string; itemCount: number }>;
+  rejectQrOrder(storeId: string, qrOrderId: string, actor: AuthSession): Promise<void>;
+
+  // Staff Attendance & Payroll Time Logs
+  checkInStaff(storeId: string, actor: AuthSession): Promise<TimeLog>;
+  checkOutStaff(storeId: string, timeLogId: string, actor: AuthSession): Promise<TimeLog>;
+  saveTimeLog(storeId: string, log: TimeLog, actor: AuthSession): Promise<TimeLog>;
+  deleteTimeLog(storeId: string, timeLogId: string): Promise<void>;
+
+  // Monthly Fixed Costs (OPEX)
+  saveFixedCostsForMonth(storeId: string, monthKey: string, items: FixedCostItem[]): Promise<void>;
+
+  // Split Bill & Quick-Pin Best Sellers & Bulk Restock
+  splitAndCheckoutOrder(storeId: string, payload: SplitAndCheckoutOrderPayload): Promise<Order>;
+  toggleMenuPin(storeId: string, itemId: string, isPinned: boolean): Promise<void>;
+  bulkRestockIngredients(
+    storeId: string,
+    items: BulkRestockItemPayload[],
+    actorName: string,
+    deductFromOpenShift?: boolean
+  ): Promise<number>;
 }

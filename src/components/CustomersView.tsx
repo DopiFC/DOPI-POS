@@ -2,6 +2,7 @@ import { useMemo, useState, type FormEvent } from 'react';
 import {
   Award,
   BookOpen,
+  Download,
   History,
   MapPin,
   Pencil,
@@ -17,6 +18,8 @@ import {
 import { dopiBackend } from '../services/backend';
 import type { CustomerGroup, CustomerProfile, Order, OrderItem, StoreSnapshot } from '../types/pos';
 import {
+  buildCsvContent,
+  downloadCsvFile,
   formatDateTime,
   formatVnd,
   generateNextCode,
@@ -274,8 +277,8 @@ export function CustomersView({ snapshot, onNotify }: CustomersViewProps) {
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 flex-1 md:max-w-md">
-          <div className="relative flex-1 min-w-0">
+        <div className="flex flex-wrap items-center gap-2 flex-1 md:max-w-lg">
+          <div className="relative flex-1 min-w-[160px]">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
             <input
               type="search"
@@ -286,6 +289,45 @@ export function CustomersView({ snapshot, onNotify }: CustomersViewProps) {
               className="w-full h-10 pl-9 pr-3 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
             />
           </div>
+          <button
+            type="button"
+            onClick={() => {
+              const headers = [
+                'Mã KH',
+                'Tên khách hàng',
+                'Số điện thoại',
+                'Nhóm khách',
+                'Điểm tích lũy',
+                'Số lần ghé',
+                'Tổng chi tiêu (VNĐ)',
+                'Công nợ hiện tại (VNĐ)',
+                'Lần ghé gần nhất',
+                'Ghi chú',
+              ];
+              const rows = filtered.map((entry) => {
+                const c = entry.customer;
+                return [
+                  c.code || c.id,
+                  c.name,
+                  c.phone,
+                  (c.group && GROUP_META[c.group]?.label) || 'Khách quen',
+                  c.points || 0,
+                  entry.orderCount || c.visitCount || 0,
+                  entry.totalSpent || c.totalSpent || 0,
+                  entry.unpaidDebt || 0,
+                  entry.lastVisitAt ? formatDateTime(entry.lastVisitAt) : '',
+                  c.notes || '',
+                ];
+              });
+              const csv = buildCsvContent(headers, rows);
+              downloadCsvFile(`khach-hang-${snapshot.store.storeCode || 'dopi'}.csv`, csv);
+              onNotify('success', `Đã xuất ${filtered.length} khách hàng ra Excel (.csv)`);
+            }}
+            className="h-10 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <Download className="w-4 h-4" aria-hidden="true" />
+            <span>Xuất Excel (.csv)</span>
+          </button>
           <button
             type="button"
             onClick={openCreate}

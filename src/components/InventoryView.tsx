@@ -11,11 +11,13 @@ import {
   Pencil,
   Plus,
   Search,
+  ShoppingCart,
   Sparkles,
   Trash2,
   TrendingDown,
   Truck,
   X,
+  Copy,
 } from 'lucide-react';
 import { POPULAR_FNB_INGREDIENTS, stripVietnameseAccents } from '../data/recipeSuggestions';
 import { dopiBackend } from '../services/backend';
@@ -36,10 +38,12 @@ import {
   computeInventoryValuation,
   computePurchaseOrderTotals,
   computeRecipeCogs,
+  downloadCsvFile,
   formatDateTime,
   formatVnd,
   generateNextCode,
 } from '../utils/posMath';
+import { computeShoppingList, formatShoppingListForZalo } from '../utils/posFeatureMath';
 
 interface InventoryViewProps {
   snapshot: StoreSnapshot;
@@ -71,23 +75,16 @@ const PURCHASE_UNIT_PRESETS: Array<{ unit: string; defaultBase: string; defaultC
   { unit: 'cái', defaultBase: 'cái', defaultConv: 1 },
 ];
 
-function downloadCsvFile(filename: string, csvContent: string) {
-  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  link.click();
-  URL.revokeObjectURL(url);
-}
-
 function formatUnitCostDisplay(unitCost: number, baseUnit: string): string {
   const rounded = unitCost >= 10 ? Math.round(unitCost) : Math.round(unitCost * 10) / 10;
   return `${rounded.toLocaleString('vi-VN')}đ / 1 ${baseUnit}`;
 }
 
 export function InventoryView({ snapshot, session, onNotify }: InventoryViewProps) {
-  const [subTab, setSubTab] = useState<'stock' | 'purchases' | 'movements' | 'recipes'>('stock');
+  const [subTab, setSubTab] = useState<'stock' | 'shopping' | 'purchases' | 'movements' | 'recipes'>('stock');
+  const [shoppingQtyOverrides, setShoppingQtyOverrides] = useState<Record<string, number>>({});
+  const [deductMarketFromShift, setDeductMarketFromShift] = useState(false);
+  const [bulkRestocking, setBulkRestocking] = useState(false);
 
   // Stock filters
   const [stockSearch, setStockSearch] = useState('');
@@ -583,8 +580,90 @@ export function InventoryView({ snapshot, session, onNotify }: InventoryViewProp
     }
   }
 
+  const shoppingSummary = useMemo(
+    () => computeShoppingList(snapshot.ingredients),
+    [snapshot.ingredients]
+  );
+
+  const effectiveShoppingItems = useMemo(() => {
+    return shoppingSummary.items.map((item) => {
+      const override = shoppingQtyOverrides[item.ingredientId];
+      const qty = override !== undefined ? Math.max(0, Math.round(override)) : item.suggestedPurchaseQty;
+      return {
+        ...item,
+        suggestedPurchaseQty: qty,
+        estimatedCost: Math.round(qty * item.unitPrice),
+      };
+    });
+  }, [shoppingSummary.items, shoppingQtyOverrides]);
+
+  const effectiveShoppingTotal = useMemo(
+    () => effectiveShoppingItems.reduce((s, it) => s + it.estimatedCost, 0),
+    [effectiveShoppingItems]
+  );
+
+  async function handleCopyZaloShoppingList() {
+    const text = formatShoppingListForZalo(
+      snapshot.store.name,
+      effectiveShoppingItems.filter((i) => i.suggestedPurchaseQty > 0),
+      effectiveShoppingTotal
+    );
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify('success', 'Đã copy Phiếu đi chợ chuẩn Zalo', 'Mở Zalo nhóm/bếp và bấm Dán để gửi ngay.');
+    } catch {
+      onNotify('info', 'Nội dung Phiếu đi chợ', text);
+    }
+  }
+
+  async function handleBulkRestockAll() {
+    const valid = effectiveShoppingItems.filter((i) => i.suggestedPurchaseQty > 0);
+    if (valid.length === 0) {
+      onNotify('warning', 'Không có mặt hàng nào cần nhập kho.');
+      return;
+    }
+    setBulkRestocking(true);
+    try {
+      const updatedCount = await dopiBackend.bulkRestockIngredients(
+        snapshot.store.id,
+        valid.map((i) => ({
+          ingredientId: i.ingredientId,
+          quantityPurchaseUnit: i.suggestedPurchaseQty,
+          unitPrice: i.unitPrice,
+        })),
+        session.name,
+        deductMarketFromShift
+      );
+      setShoppingQtyOverrides({});
+      onNotify(
+        'success',
+        `Đã nhập kho nhanh ${updatedCount} nguyên liệu!`,
+        deductMarketFromShift
+          ? `Đã trừ ${formatVnd(effectiveShoppingTotal)} vào phiếu chi ca đang mở.`
+          : 'Tồn kho và Thẻ kho Xuất-Nhập-Tồn đã được cập nhật.'
+      );
+      setSubTab('stock');
+    } catch (err) {
+      onNotify(
+        'error',
+        'Không thể nhập kho nhanh toàn bộ',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setBulkRestocking(false);
+    }
+  }
+
   function handleExportMovementsCsv() {
-    const headers = ['Thoi gian', 'Nguyen lieu', 'Loai bien dong', 'So luong', 'Ton sau GD', 'Nguoi thuc hien', 'Ghi chu'];
+    const headers = [
+      'Thời gian',
+      'Nguyên liệu',
+      'Loại biến động',
+      'Số lượng',
+      'Tồn sau GD',
+      'Người thực hiện',
+      'Ghi chú',
+    ];
     const rows = filteredMovements.map((m) => [
       formatDateTime(m.createdAt),
       m.ingredientName,
@@ -594,8 +673,11 @@ export function InventoryView({ snapshot, session, onNotify }: InventoryViewProp
       m.actorName,
       m.note,
     ]);
-    downloadCsvFile(`the-kho-dopi-${new Date().toISOString().slice(0, 10)}.csv`, buildCsvContent(headers, rows));
-    onNotify('info', 'Đã xuất file Thẻ kho Xuất-Nhập-Tồn (CSV)');
+    downloadCsvFile(
+      `the-kho-xuat-nhap-ton-${new Date().toISOString().slice(0, 10)}.csv`,
+      buildCsvContent(headers, rows)
+    );
+    onNotify('success', 'Đã xuất Lịch sử Xuất-Nhập-Tồn ra Excel (.csv)');
   }
 
   return (
@@ -657,6 +739,12 @@ export function InventoryView({ snapshot, session, onNotify }: InventoryViewProp
           <div className="inline-flex p-1 bg-slate-100 rounded-xl border border-slate-200/70">
             {[
               { id: 'stock', label: `Tồn kho (${snapshot.ingredients.length})`, icon: Package },
+              {
+                id: 'shopping',
+                label: `Cần nhập hàng (${shoppingSummary.lowCount})`,
+                icon: ShoppingCart,
+                alert: shoppingSummary.lowCount > 0,
+              },
               { id: 'purchases', label: `Phiếu nhập & NCC (${snapshot.purchaseOrders.length})`, icon: Truck },
               { id: 'movements', label: `Xuất-Nhập-Tồn (${snapshot.stockMovements.length})`, icon: History },
               { id: 'recipes', label: `Bảng Cost (${snapshot.menuItems.length})`, icon: BookOpen },
@@ -668,7 +756,11 @@ export function InventoryView({ snapshot, session, onNotify }: InventoryViewProp
                   type="button"
                   onClick={() => setSubTab(tab.id as typeof subTab)}
                   className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                    subTab === tab.id ? 'bg-white text-[#0F172A] shadow-xs' : 'text-[#64748B] hover:text-[#0F172A]'
+                    subTab === tab.id
+                      ? 'bg-white text-[#0F172A] shadow-xs'
+                      : tab.alert
+                        ? 'text-rose-700 hover:bg-rose-50/80'
+                        : 'text-[#64748B] hover:text-[#0F172A]'
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -735,7 +827,7 @@ export function InventoryView({ snapshot, session, onNotify }: InventoryViewProp
               className="h-10 px-4 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[#0F172A] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
             >
               <Download className="w-4 h-4" aria-hidden="true" />
-              <span>Xuất CSV thẻ kho</span>
+              <span>Xuất Excel (.csv)</span>
             </button>
           )}
         </div>
@@ -963,6 +1055,166 @@ export function InventoryView({ snapshot, session, onNotify }: InventoryViewProp
                     </div>
                   );
                 })}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* TAB 1B: AUTO SHOPPING LIST (PHIẾU ĐI CHỢ TỰ ĐỘNG) */}
+      {subTab === 'shopping' && (
+        <div className="space-y-4">
+          <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <ShoppingCart className="w-4.5 h-4.5 text-blue-600" />
+                <h3 className="text-sm sm:text-base font-bold text-[#0F172A]">
+                  Phiếu dự trù đi chợ tự động ({effectiveShoppingItems.length} mặt hàng dưới định mức)
+                </h3>
+              </div>
+              <p className="text-xs text-[#64748B]">
+                Tự lọc mọi nguyên liệu có tồn kho &le; định mức cảnh báo · Ước tính tổng tiền cần chi:{' '}
+                <strong className="text-sm font-extrabold text-[#2563EB] tabular-nums">
+                  {formatVnd(effectiveShoppingTotal)}
+                </strong>
+              </p>
+              <label className="inline-flex items-center gap-2 pt-1 text-xs text-slate-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={deductMarketFromShift}
+                  onChange={(e) => setDeductMarketFromShift(e.target.checked)}
+                  className="w-4 h-4 accent-[#0F172A] rounded"
+                />
+                <span>Đồng thời ghi Phiếu Chi tiền đi chợ vào ca thu ngân đang mở (nếu có)</span>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleCopyZaloShoppingList}
+                className="h-10 px-3.5 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#2563EB] text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy danh sách gửi Zalo</span>
+              </button>
+              <button
+                type="button"
+                disabled={bulkRestocking || effectiveShoppingItems.length === 0}
+                onClick={handleBulkRestockAll}
+                className="h-10 px-4 rounded-xl bg-[#059669] hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs"
+              >
+                <Check className="w-4 h-4" />
+                <span>{bulkRestocking ? 'Đang nhập kho...' : 'Nhập kho nhanh toàn bộ'}</span>
+              </button>
+            </div>
+          </div>
+
+          {effectiveShoppingItems.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-2">
+              <ClipboardCheck className="w-8 h-8 text-emerald-500 mx-auto" />
+              <p className="text-sm font-bold text-[#0F172A]">Kho đang ở trạng thái an toàn!</p>
+              <p className="text-xs text-[#64748B]">
+                Tất cả nguyên vật liệu đều lớn hơn định mức cảnh báo, chưa cần đi chợ bổ sung.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="hidden md:block bg-white border border-slate-200 rounded-xl overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-[#64748B] font-semibold">
+                        <th className="py-3 px-4">Nguyên liệu</th>
+                        <th className="py-3 px-4 text-right">Tồn / Định mức</th>
+                        <th className="py-3 px-4 text-right">Giá nhập gần nhất</th>
+                        <th className="py-3 px-4 text-right">SL đề xuất mua</th>
+                        <th className="py-3 px-4 text-right">Ước tính chi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {effectiveShoppingItems.map((item) => (
+                        <tr key={item.ingredientId} className="hover:bg-slate-50/70">
+                          <td className="py-3 px-4">
+                            <p className="font-bold text-[#0F172A]">{item.name}</p>
+                            <p className="text-[11px] text-slate-500">
+                              1 {item.purchaseUnit} = {item.conversionRate} {item.baseUnit}
+                            </p>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums text-rose-600 font-semibold">
+                            {item.currentStock} / {item.minThreshold} {item.baseUnit}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
+                            {formatVnd(item.unitPrice)} / {item.purchaseUnit}
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <input
+                                type="number"
+                                min={0}
+                                value={item.suggestedPurchaseQty}
+                                onChange={(e) =>
+                                  setShoppingQtyOverrides((prev) => ({
+                                    ...prev,
+                                    [item.ingredientId]: Math.max(0, Number(e.target.value) || 0),
+                                  }))
+                                }
+                                className="w-20 h-8 px-2 text-right font-bold tabular-nums border border-slate-200 rounded-lg focus:border-blue-500 focus:outline-none"
+                              />
+                              <span className="text-slate-500 font-medium">{item.purchaseUnit}</span>
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono font-bold tabular-nums text-[#0F172A]">
+                            {formatVnd(item.estimatedCost)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Mobile Smart Cards */}
+              <div className="md:hidden space-y-2.5">
+                {effectiveShoppingItems.map((item) => (
+                  <div
+                    key={item.ingredientId}
+                    className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-sm font-bold text-[#0F172A]">{item.name}</p>
+                        <p className="text-[11px] text-rose-600 font-mono tabular-nums">
+                          Tồn {item.currentStock} / Định mức {item.minThreshold} {item.baseUnit}
+                        </p>
+                      </div>
+                      <span className="text-sm font-bold text-[#0F172A] tabular-nums">
+                        {formatVnd(item.estimatedCost)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-xs">
+                      <span className="text-slate-500 tabular-nums">
+                        ~{formatVnd(item.unitPrice)}/{item.purchaseUnit}
+                      </span>
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="text-slate-600 font-medium">Mua:</span>
+                        <input
+                          type="number"
+                          min={0}
+                          value={item.suggestedPurchaseQty}
+                          onChange={(e) =>
+                            setShoppingQtyOverrides((prev) => ({
+                              ...prev,
+                              [item.ingredientId]: Math.max(0, Number(e.target.value) || 0),
+                            }))
+                          }
+                          className="w-16 h-8 px-2 text-right font-bold tabular-nums border border-slate-200 rounded-lg"
+                        />
+                        <span className="text-slate-600">{item.purchaseUnit}</span>
+                      </div>
+                    </div>
+                  </div>
+                ))}
               </div>
             </>
           )}

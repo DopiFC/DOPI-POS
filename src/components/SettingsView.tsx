@@ -23,6 +23,7 @@ import {
   resolveChannelCommissions,
   resolveLoyaltyConfig,
 } from '../utils/posMath';
+import { TableQrModal } from './TableQrModal';
 
 interface SettingsViewProps {
   snapshot: StoreSnapshot;
@@ -107,6 +108,7 @@ export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
   const [tName, setTName] = useState('');
   const [tZone, setTZone] = useState<string>(TABLE_ZONES[0]);
   const [tSeats, setTSeats] = useState('4');
+  const [qrTable, setQrTable] = useState<DiningTable | null>(null);
 
   const selectedBank = VIETQR_BANKS.find((b) => b.bin === bankBin) || VIETQR_BANKS[0];
   const previewQrUrl = computeVietQrUrl(
@@ -925,6 +927,15 @@ export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
+                            onClick={() => setQrTable(t)}
+                            aria-label={`Mã QR ${t.name}`}
+                            className="h-8 px-2.5 rounded-lg border border-blue-200 bg-blue-50/70 hover:bg-blue-100 text-[#2563EB] text-xs font-semibold inline-flex items-center gap-1"
+                          >
+                            <QrCode className="w-3.5 h-3.5" />
+                            <span>Mã QR</span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => openEditTable(t)}
                             aria-label={`Sửa ${t.name}`}
                             className="w-8 h-8 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600 flex items-center justify-center"
@@ -972,6 +983,15 @@ export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
                     </p>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setQrTable(t)}
+                      aria-label={`Mã QR ${t.name}`}
+                      className="h-8 px-2 rounded-lg border border-blue-200 bg-blue-50 text-[#2563EB] text-[11px] font-semibold flex items-center gap-1"
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                      <span>QR</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => openEditTable(t)}
@@ -1220,6 +1240,15 @@ export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
             </div>
           </form>
         </div>
+      )}
+
+      {qrTable && (
+        <TableQrModal
+          store={snapshot.store}
+          table={qrTable}
+          onClose={() => setQrTable(null)}
+          onNotify={(type, msg) => onNotify(type, msg)}
+        />
       )}
     </div>
   );
