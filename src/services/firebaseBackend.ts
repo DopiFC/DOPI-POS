@@ -957,7 +957,11 @@ class FirebaseBackend implements DopiBackend {
           qrOrders = s.docs.map((d) => d.data() as QrOrder);
           emit();
         },
-        handleErr(`stores/${storeId}/qr_orders`, OperationType.LIST)
+        (err) => {
+          qrOrders = [];
+          emit();
+          handleErr(`stores/${storeId}/qr_orders`, OperationType.LIST)(err);
+        }
       ),
     ];
 
@@ -969,7 +973,11 @@ class FirebaseBackend implements DopiBackend {
             timeLogs = s.docs.map((d) => d.data() as TimeLog);
             emit();
           },
-          handleErr(`stores/${storeId}/time_logs`, OperationType.LIST)
+          (err) => {
+            timeLogs = [];
+            emit();
+            handleErr(`stores/${storeId}/time_logs`, OperationType.LIST)(err);
+          }
         )
       );
     }
@@ -1061,7 +1069,11 @@ class FirebaseBackend implements DopiBackend {
             timeLogs = s.docs.map((d) => d.data() as TimeLog);
             emit();
           },
-          handleErr(`stores/${storeId}/time_logs`, OperationType.LIST)
+          (err) => {
+            timeLogs = [];
+            emit();
+            handleErr(`stores/${storeId}/time_logs`, OperationType.LIST)(err);
+          }
         ),
         onSnapshot(
           collection(db, 'stores', storeId, 'fixed_costs'),
@@ -1069,7 +1081,11 @@ class FirebaseBackend implements DopiBackend {
             fixedCosts = s.docs.map((d) => d.data() as FixedCostItem);
             emit();
           },
-          handleErr(`stores/${storeId}/fixed_costs`, OperationType.LIST)
+          (err) => {
+            fixedCosts = [];
+            emit();
+            handleErr(`stores/${storeId}/fixed_costs`, OperationType.LIST)(err);
+          }
         ),
         onSnapshot(
           query(collection(db, 'stores', storeId, 'audit_logs'), orderBy('createdAt', 'desc'), limit(200)),

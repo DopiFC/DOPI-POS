@@ -42,6 +42,7 @@ import { ToastContainer } from './components/ToastContainer';
 import { UpgradeModal } from './components/UpgradeModal';
 import { DOPI_INCOME_APP_URL, SUPER_ADMIN_EMAIL } from './config/firebaseConfig';
 import { dopiBackend } from './services/backend';
+import { describeSyncError } from './utils/syncErrors';
 import type { AuthSession, NavTab, StoreProfile, StoreSnapshot, SystemAnnouncement, ToastKind, ToastMessage } from './types/pos';
 import {
   mapAnnouncementsToNotices,
@@ -105,16 +106,22 @@ function parseHashTab(allowed: NavTab[]): NavTab {
   return allowed[0] || 'pos';
 }
 
+const recentSyncToastAt = new Map<string, number>();
+const SYNC_ERROR_COOLDOWN_MS = 30_000;
+const OPTIONAL_RULES_COOLDOWN_MS = 5 * 60_000;
+
+function shouldNotifySyncError(dedupeKey: string, isOptionalRulesMissing: boolean): boolean {
+  const effectiveKey = isOptionalRulesMissing ? 'optional_rules_missing_any' : dedupeKey;
+  const cooldown = isOptionalRulesMissing ? OPTIONAL_RULES_COOLDOWN_MS : SYNC_ERROR_COOLDOWN_MS;
+  const now = Date.now();
+  const prev = recentSyncToastAt.get(effectiveKey) || 0;
+  if (now - prev < cooldown) return false;
+  recentSyncToastAt.set(effectiveKey, now);
+  return true;
+}
+
 function formatSyncErrorMessage(raw: string): string {
-  try {
-    const parsed = JSON.parse(raw) as { error?: string; path?: string };
-    if (parsed?.error?.toLowerCase().includes('permission')) {
-      return 'Tài khoản hiện tại không đủ quyền đồng bộ một phần dữ liệu. Vui lòng đăng nhập lại.';
-    }
-    return parsed?.error || 'Không thể đồng bộ dữ liệu thời gian thực.';
-  } catch {
-    return raw || 'Không thể đồng bộ dữ liệu thời gian thực.';
-  }
+  return describeSyncError(raw).message;
 }
 
 interface ErrorBoundaryState {
@@ -506,7 +513,9 @@ function AppInner() {
         setSnapshot(nextSnap);
       },
       (err) => {
-        pushToast('error', 'Lỗi đồng bộ dữ liệu', formatSyncErrorMessage(err.message));
+        const info = describeSyncError(err.message);
+        if (!shouldNotifySyncError(info.dedupeKey, info.isOptionalRulesMissing)) return;
+        pushToast(info.severity, info.title, info.message);
       },
       session.role,
       session.uid
