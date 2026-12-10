@@ -154,8 +154,8 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-4">
-          <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-6 text-center space-y-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+        <div className="min-h-screen bg-[#F6F8FB] flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white border border-[#E5E9F0] rounded-xl p-6 text-center space-y-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
             <h2 className="text-base font-bold text-slate-900">Đã có sự cố xảy ra</h2>
             <p className="text-xs text-slate-500 leading-relaxed">{this.state.message}</p>
             <button
@@ -206,12 +206,25 @@ function AppRouteGate() {
   return (
     <Suspense
       fallback={
-        <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
-          <div className="text-center space-y-2.5">
-            <div className="w-10 h-10 rounded-xl bg-[#0F172A] text-white flex items-center justify-center mx-auto">
-              <Coffee className="w-5 h-5" />
+        <div className="min-h-screen bg-[#F6F8FB] p-4 sm:p-6 lg:p-8">
+          <div className="max-w-4xl mx-auto space-y-5">
+            <div className="fintech-card p-4 flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#0F172A] text-white flex items-center justify-center shrink-0">
+                <Coffee className="w-5 h-5" />
+              </div>
+              <div className="space-y-1.5">
+                <p className="text-sm font-bold text-[#0F172A]">Đang khởi động DOPI POS...</p>
+                <div className="h-2.5 w-36 rounded skeleton-shimmer" />
+              </div>
             </div>
-            <p className="text-sm font-semibold text-slate-700">Đang khởi động DOPI POS...</p>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              {[1, 2, 3].map((i) => (
+                <div key={i} className="fintech-card p-4 space-y-2.5">
+                  <div className="h-4 w-20 rounded skeleton-shimmer" />
+                  <div className="h-6 w-28 rounded skeleton-shimmer" />
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       }
@@ -738,12 +751,32 @@ function AppInner() {
 
   if (booting) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-4">
-        <div className="text-center space-y-2.5">
-          <div className="w-10 h-10 rounded-xl bg-[#0F172A] text-white flex items-center justify-center mx-auto shadow-xs">
-            <Coffee className="w-5 h-5" />
+      <div className="min-h-screen bg-[#F6F8FB] p-4 sm:p-6 lg:p-8">
+        <div className="max-w-4xl mx-auto space-y-5">
+          <div className="fintech-card p-4 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#0F172A] text-white flex items-center justify-center shrink-0">
+                <Coffee className="w-5 h-5" />
+              </div>
+              <div className="space-y-1.5">
+                <p className="text-sm font-bold text-[#0F172A]">Đang khởi động DOPI POS...</p>
+                <div className="h-2.5 w-36 rounded skeleton-shimmer" />
+              </div>
+            </div>
+            <div className="h-7 w-24 rounded-full skeleton-shimmer" />
           </div>
-          <p className="text-sm font-semibold text-slate-700">Đang khởi động DOPI POS...</p>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+            {[1, 2, 3, 4].map((i) => (
+              <div key={i} className="fintech-card p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="h-4 w-16 rounded skeleton-shimmer" />
+                  <div className="h-5 w-14 rounded-md skeleton-shimmer" />
+                </div>
+                <div className="h-6 w-24 rounded skeleton-shimmer" />
+                <div className="h-9 w-full rounded-lg skeleton-shimmer" />
+              </div>
+            ))}
+          </div>
         </div>
       </div>
     );
@@ -794,19 +827,38 @@ function AppInner() {
 
   if (!snapshot) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
-        <div className="text-center space-y-3">
-          <div className="w-9 h-9 rounded-lg bg-[#0F172A] text-white flex items-center justify-center mx-auto">
-            <Coffee className="w-4 h-4" />
+      <div className="min-h-screen bg-[#F6F8FB] p-4 sm:p-6 lg:p-8">
+        <div className="max-w-4xl mx-auto space-y-5">
+          <div className="fintech-card p-4 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-[#0F172A] text-white flex items-center justify-center shrink-0">
+                <Coffee className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <p className="text-sm font-bold text-[#0F172A] truncate">Đang đồng bộ dữ liệu cửa hàng...</p>
+                <p className="text-xs text-[#64748B] truncate">Kết nối Cloud Firestore thời gian thực</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="min-h-[38px] px-3 rounded-lg border border-[#E5E9F0] text-xs font-semibold text-[#2563EB] hover:bg-blue-50 shrink-0 transition-colors"
+            >
+              Đăng nhập lại
+            </button>
           </div>
-          <p className="text-sm font-semibold text-slate-700">Đang đồng bộ dữ liệu cửa hàng...</p>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="text-xs font-semibold text-[#2563EB] hover:underline"
-          >
-            Quay lại màn hình đăng nhập
-          </button>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+            {[1, 2, 3, 4, 5, 6].map((i) => (
+              <div key={i} className="fintech-card p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="h-4 w-20 rounded skeleton-shimmer" />
+                  <div className="h-5 w-12 rounded-md skeleton-shimmer" />
+                </div>
+                <div className="h-3 w-28 rounded skeleton-shimmer" />
+                <div className="h-9 w-full rounded-lg skeleton-shimmer" />
+              </div>
+            ))}
+          </div>
         </div>
       </div>
     );
@@ -833,10 +885,10 @@ function AppInner() {
           : 'Nhân viên ORDER';
 
   return (
-    <div className="min-h-screen max-w-[100vw] overflow-x-hidden bg-[#F8FAFC] text-[#0F172A] flex">
-      {/* DESKTOP FIXED SIDEBAR (240px Fintech Minimal Light Surface) */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:fixed lg:inset-y-0 bg-white border-r border-slate-200 z-30">
-        <div className="px-4 py-4 border-b border-slate-200 shrink-0 space-y-3">
+    <div className="min-h-screen max-w-[100vw] overflow-x-hidden bg-[#F6F8FB] text-[#0F172A] flex">
+      {/* DESKTOP FIXED SIDEBAR (240px Fintech Minimal 2.0 Light Surface) */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:fixed lg:inset-y-0 bg-white border-r border-[#E5E9F0] z-30">
+        <div className="px-4 py-4 border-b border-[#E5E9F0] shrink-0 space-y-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-lg bg-[#0F172A] flex items-center justify-center shrink-0">
               <Coffee className="w-4 h-4 text-white" aria-hidden="true" />
@@ -1069,6 +1121,8 @@ function AppInner() {
               onNotify={pushToast}
               focusTableId={focusTableId}
               onFocusTableHandled={() => setFocusTableId(null)}
+              activeOnlineCount={activeOnlineCount}
+              onOpenOnlineTab={allowedTabs.includes('online') ? () => navigateTab('online') : undefined}
             />
           )}
 
@@ -1128,9 +1182,9 @@ function AppInner() {
       {/* MOBILE BOTTOM NAVIGATION BAR (Frosted Glass + Safe Area + Top Indicator Line) */}
       <nav
         aria-label="Thanh điều hướng di động"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/90 backdrop-blur-md border-t border-slate-200 pb-safe"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/92 backdrop-blur-md border-t border-[#E5E9F0] pb-safe"
       >
-        <div className="h-[60px] flex items-stretch justify-around px-1">
+        <div className="h-[62px] flex items-stretch justify-around px-1">
           {mobilePrimaryTabs.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
@@ -1142,7 +1196,7 @@ function AppInner() {
                   setMobileMoreOpen(false);
                   navigateTab(item.id);
                 }}
-                className={`relative flex-1 min-w-0 flex flex-col items-center justify-center gap-1 transition-colors ${
+                className={`relative flex-1 min-w-0 min-h-[42px] flex flex-col items-center justify-center gap-1 transition-all active:scale-[0.98] ${
                   isActive ? 'text-[#0F172A]' : 'text-slate-400 hover:text-slate-600'
                 }`}
               >
@@ -1181,7 +1235,7 @@ function AppInner() {
               href={DOPI_INCOME_APP_URL}
               target="_blank"
               rel="noopener noreferrer"
-              className="relative flex-1 min-w-0 flex flex-col items-center justify-center gap-1 text-slate-500 hover:text-[#059669] transition-colors"
+              className="relative flex-1 min-w-0 min-h-[42px] flex flex-col items-center justify-center gap-1 text-slate-500 hover:text-[#059669] transition-all active:scale-[0.98]"
             >
               <Calculator className="w-[20px] h-[20px]" strokeWidth={1.75} aria-hidden="true" />
               <span className="text-[10px] leading-none font-medium whitespace-nowrap">
@@ -1194,7 +1248,7 @@ function AppInner() {
             <button
               type="button"
               onClick={() => setMobileMoreOpen((v) => !v)}
-              className={`relative flex-1 min-w-0 flex flex-col items-center justify-center gap-1 transition-colors ${
+              className={`relative flex-1 min-w-0 min-h-[42px] flex flex-col items-center justify-center gap-1 transition-all active:scale-[0.98] ${
                 mobileMoreOpen || mobileExtraTabs.some((t) => t.id === activeTab)
                   ? 'text-[#0F172A]'
                   : 'text-slate-400 hover:text-slate-600'

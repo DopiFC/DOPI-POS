@@ -4,7 +4,6 @@ import {
   Bike,
   Clock,
   Download,
-  Printer,
   Receipt,
   Search,
   ShieldAlert,
@@ -682,40 +681,68 @@ export function ReportsAuditView({ snapshot, onNotify }: ReportsAuditViewProps) 
         {metrics.channelBreakdown.length === 0 ? (
           <p className="p-8 text-center text-xs text-[#64748B]">Chưa có dữ liệu kênh bán hàng trong khoảng thời gian này.</p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-[#64748B] font-semibold">
-                  <th className="py-3 px-4">Kênh bán hàng</th>
-                  <th className="py-3 px-4 text-right">Số đơn</th>
-                  <th className="py-3 px-4 text-right">Doanh thu tổng</th>
-                  <th className="py-3 px-4 text-right">Chiết khấu sàn</th>
-                  <th className="py-3 px-4 text-right">Giá vốn (COGS)</th>
-                  <th className="py-3 px-4 text-right">Lợi nhuận thực nhận</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {metrics.channelBreakdown.map((ch) => (
-                  <tr key={ch.channel} className="hover:bg-slate-50/70">
-                    <td className="py-3 px-4 font-bold text-[#0F172A]">{ch.label}</td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">{ch.orderCount}</td>
-                    <td className="py-3 px-4 text-right font-mono font-bold tabular-nums text-[#0F172A]">
-                      {formatVnd(ch.grossRevenue)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-[#D97706]">
-                      {ch.platformFee > 0 ? `-${formatVnd(ch.platformFee)}` : '0đ'}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-[#64748B]">
-                      {formatVnd(ch.cogs)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono font-bold tabular-nums text-[#059669]">
-                      {formatVnd(ch.netProfit)}
-                    </td>
+          <>
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-[#64748B] font-semibold">
+                    <th className="py-3 px-4">Kênh bán hàng</th>
+                    <th className="py-3 px-4 text-right">Số đơn</th>
+                    <th className="py-3 px-4 text-right">Doanh thu tổng</th>
+                    <th className="py-3 px-4 text-right">Chiết khấu sàn</th>
+                    <th className="py-3 px-4 text-right">Giá vốn (COGS)</th>
+                    <th className="py-3 px-4 text-right">Lợi nhuận thực nhận</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {metrics.channelBreakdown.map((ch) => (
+                    <tr key={ch.channel} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-4 font-bold text-[#0F172A]">{ch.label}</td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">{ch.orderCount}</td>
+                      <td className="py-3 px-4 text-right font-mono font-bold tabular-nums text-[#0F172A]">
+                        {formatVnd(ch.grossRevenue)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-[#D97706]">
+                        {ch.platformFee > 0 ? `-${formatVnd(ch.platformFee)}` : '0đ'}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-[#64748B]">
+                        {formatVnd(ch.cogs)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono font-bold tabular-nums text-[#059669]">
+                        {formatVnd(ch.netProfit)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile Smart Cards */}
+            <div className="md:hidden divide-y divide-slate-100">
+              {metrics.channelBreakdown.map((ch) => (
+                <div key={ch.channel} className="p-3.5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-bold text-[#0F172A] truncate">{ch.label}</p>
+                      <p className="text-[11px] text-[#64748B] font-mono tabular-nums">
+                        {ch.orderCount} đơn · Tổng {formatVnd(ch.grossRevenue)}
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <p className="font-mono font-bold tabular-nums text-[#059669]">
+                        {formatVnd(ch.netProfit)}
+                      </p>
+                      <p className="text-[10px] text-[#64748B]">Lợi nhuận</p>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-[#64748B] font-mono tabular-nums pt-1 border-t border-slate-100">
+                    <span>Phí sàn: {ch.platformFee > 0 ? `-${formatVnd(ch.platformFee)}` : '0đ'}</span>
+                    <span>COGS: {formatVnd(ch.cogs)}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
         )}
       </div>
 
@@ -927,9 +954,9 @@ export function ReportsAuditView({ snapshot, onNotify }: ReportsAuditViewProps) 
                                 items: snapshot.orderItems.filter((it) => it.orderId === ord.id),
                               })
                             }
-                            className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-[#0F172A] font-semibold inline-flex items-center gap-1"
+                            className="px-2.5 py-1.5 rounded-lg border border-[#E5E9F0] hover:bg-slate-50 text-[#0F172A] font-semibold inline-flex items-center gap-1"
                           >
-                            <Printer className="w-3.5 h-3.5 text-[#2563EB]" aria-hidden="true" />
+                            <Receipt className="w-3.5 h-3.5 text-[#2563EB]" aria-hidden="true" />
                             <span>Bill / PNG</span>
                           </button>
                         </td>
@@ -967,9 +994,9 @@ export function ReportsAuditView({ snapshot, onNotify }: ReportsAuditViewProps) 
                           })
                         }
                         aria-label={`Xem hóa đơn ${ord.orderCode}`}
-                        className="w-8 h-8 rounded-lg border border-slate-200 flex items-center justify-center text-[#2563EB]"
+                        className="w-9 h-9 rounded-lg border border-[#E5E9F0] flex items-center justify-center text-[#2563EB]"
                       >
-                        <Printer className="w-3.5 h-3.5" />
+                        <Receipt className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>
                     </div>
                   </div>

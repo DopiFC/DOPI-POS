@@ -17,7 +17,7 @@
     max-width: 100vw;
     overflow-x: hidden;
     font-family: var(--font-sans);
-    background-color: #f8fafc;
+    background-color: #f6f8fb;
     color: #0f172a;
     -webkit-tap-highlight-color: transparent;
   }
@@ -27,16 +27,16 @@
   }
 }
 
-/* Fintech Minimal utilities */
+/* Fintech Minimal 2.0 utilities */
 .fintech-card {
   background-color: #ffffff;
-  border: 1px solid #e2e8f0;
+  border: 1px solid #e5e9f0;
   border-radius: 12px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03);
 }
 
 .bg-dot-grid {
-  background-color: #f8fafc;
+  background-color: #f6f8fb;
   background-image: radial-gradient(#cbd5e1 1px, transparent 1px);
   background-size: 22px 22px;
 }
@@ -118,68 +118,18 @@
   background: #94a3b8;
 }
 
-/* Invoice & thermal receipt printing (Standard / K80 / K58) */
-@media print {
-  body * {
-    visibility: hidden !important;
+/* Fintech Minimal 2.0 Skeleton Loader */
+@keyframes fintech-shimmer {
+  0% {
+    background-position: -200% 0;
   }
+  100% {
+    background-position: 200% 0;
+  }
+}
 
-  #dopi-thermal-receipt,
-  #dopi-thermal-receipt * {
-    visibility: visible !important;
-  }
-
-  #dopi-thermal-receipt {
-    position: fixed !important;
-    inset: 0 auto auto 0 !important;
-    width: 100% !important;
-    max-width: 148mm !important;
-    padding: 0 !important;
-    margin: 0 !important;
-    background: #ffffff !important;
-    color: #000000 !important;
-    font-family: "Be Vietnam Pro", "Segoe UI", Roboto, Arial, sans-serif !important;
-    font-size: 12px !important;
-    line-height: 1.45 !important;
-    box-shadow: none !important;
-    filter: none !important;
-    border: none !important;
-    -webkit-print-color-adjust: exact !important;
-    print-color-adjust: exact !important;
-  }
-
-  #dopi-thermal-receipt .receipt-serrated-edge {
-    display: none !important;
-  }
-
-  #dopi-thermal-receipt .receipt-paper-body {
-    border: none !important;
-    padding: 5mm !important;
-    background: #ffffff !important;
-  }
-
-  #dopi-thermal-receipt.receipt-k80 {
-    width: 80mm !important;
-    max-width: 80mm !important;
-    font-size: 11px !important;
-  }
-
-  #dopi-thermal-receipt.receipt-k80 .receipt-paper-body {
-    padding: 3mm !important;
-  }
-
-  #dopi-thermal-receipt.receipt-k58 {
-    width: 58mm !important;
-    max-width: 58mm !important;
-    font-size: 10px !important;
-  }
-
-  #dopi-thermal-receipt.receipt-k58 .receipt-paper-body {
-    padding: 2mm !important;
-  }
-
-  @page {
-    margin: 0;
-    size: auto;
-  }
+.skeleton-shimmer {
+  background: linear-gradient(90deg, #eef2f6 25%, #f8fafc 50%, #eef2f6 75%);
+  background-size: 200% 100%;
+  animation: fintech-shimmer 1.4s ease-in-out infinite;
 }

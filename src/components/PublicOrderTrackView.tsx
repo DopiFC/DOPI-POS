@@ -196,13 +196,30 @@ export function PublicOrderTrackView({ storeIdentifier, orderId }: PublicOrderTr
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-5">
-        <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 p-6 text-center shadow-xs">
-          <div className="mx-auto h-11 w-11 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center mb-3 animate-pulse">
-            <Truck className="w-5 h-5" />
+      <div className="min-h-screen bg-[#F6F8FB] p-4 sm:p-6">
+        <div className="max-w-xl mx-auto space-y-4">
+          <div className="fintech-card p-4 flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl skeleton-shimmer" />
+              <div className="space-y-1.5">
+                <div className="h-4 w-36 rounded-md skeleton-shimmer" />
+                <div className="h-3 w-24 rounded-md skeleton-shimmer" />
+              </div>
+            </div>
+            <div className="h-7 w-20 rounded-full skeleton-shimmer" />
           </div>
-          <p className="text-sm font-bold text-slate-900">Đang tải tiến độ đơn {orderId}...</p>
-          <p className="text-xs text-slate-500 mt-1">Kết nối trạng thái trực tiếp từ quán</p>
+          <div className="fintech-card p-5 space-y-4">
+            <div className="h-5 w-48 rounded-md skeleton-shimmer" />
+            <div className="grid grid-cols-4 gap-2">
+              {[1, 2, 3, 4].map((i) => (
+                <div key={i} className="h-12 rounded-xl skeleton-shimmer" />
+              ))}
+            </div>
+            <div className="space-y-2 pt-2">
+              <div className="h-4 w-full rounded-md skeleton-shimmer" />
+              <div className="h-4 w-2/3 rounded-md skeleton-shimmer" />
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -210,7 +227,7 @@ export function PublicOrderTrackView({ storeIdentifier, orderId }: PublicOrderTr
 
   if (error || !order) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-5">
+      <div className="min-h-screen bg-[#F6F8FB] flex items-center justify-center p-5">
         <div className="w-full max-w-md rounded-2xl bg-white border border-rose-200 p-6 text-center shadow-xs space-y-3">
           <div className="mx-auto h-11 w-11 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center">
             <AlertCircle className="w-6 h-6" />
@@ -219,7 +236,7 @@ export function PublicOrderTrackView({ storeIdentifier, orderId }: PublicOrderTr
           <p className="text-xs text-slate-600">{error || 'Mã đơn không tồn tại.'}</p>
           <a
             href={buildDeliveryOrderUrl(storeIdentifier)}
-            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold"
+            className="inline-flex items-center gap-1.5 px-4 min-h-[42px] rounded-xl bg-slate-900 text-white text-xs font-bold active:scale-[0.98] transition-transform"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             Quay lại thực đơn quán
@@ -235,9 +252,9 @@ export function PublicOrderTrackView({ storeIdentifier, orderId }: PublicOrderTr
   const isCompleted = order.status === 'completed';
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] pb-10 text-slate-900">
+    <div className="min-h-screen bg-[#F6F8FB] pb-10 text-slate-900 overflow-x-hidden">
       {/* Header */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200">
+      <header className="sticky top-0 z-30 bg-white/92 backdrop-blur-md border-b border-[#E5E9F0]">
         <div className="max-w-xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">

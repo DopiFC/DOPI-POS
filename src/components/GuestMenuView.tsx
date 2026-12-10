@@ -468,13 +468,32 @@ export function GuestMenuView({ storeIdentifier, mode, tableId }: GuestMenuViewP
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
-        <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 p-6 text-center shadow-xs">
-          <div className="mx-auto h-10 w-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center mb-3 animate-pulse">
-            <Coffee className="w-5 h-5" />
+      <div className="min-h-screen bg-[#F6F8FB] p-4 sm:p-6">
+        <div className="max-w-3xl mx-auto space-y-4">
+          <div className="fintech-card p-4 flex items-center gap-3">
+            <div className="w-11 h-11 rounded-xl skeleton-shimmer shrink-0" />
+            <div className="flex-1 min-w-0 space-y-2">
+              <div className="h-4 w-44 rounded-md skeleton-shimmer" />
+              <div className="h-3 w-32 rounded-md skeleton-shimmer" />
+            </div>
           </div>
-          <p className="text-sm font-semibold text-slate-800">Đang mở thực đơn quán...</p>
-          <p className="text-xs text-slate-500 mt-1">Tối ưu tải nhanh 1 chạm</p>
+          <div className="flex gap-2 overflow-hidden">
+            {[1, 2, 3, 4].map((i) => (
+              <div key={i} className="h-9 w-24 rounded-full skeleton-shimmer shrink-0" />
+            ))}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {[1, 2, 3, 4, 5, 6].map((i) => (
+              <div key={i} className="fintech-card p-3.5 flex items-center gap-3">
+                <div className="w-16 h-16 rounded-xl skeleton-shimmer shrink-0" />
+                <div className="flex-1 min-w-0 space-y-2">
+                  <div className="h-4 w-3/4 rounded-md skeleton-shimmer" />
+                  <div className="h-3 w-1/2 rounded-md skeleton-shimmer" />
+                  <div className="h-4 w-20 rounded-md skeleton-shimmer" />
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
     );
@@ -482,7 +501,7 @@ export function GuestMenuView({ storeIdentifier, mode, tableId }: GuestMenuViewP
 
   if (loadError || !snapshot) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
+      <div className="min-h-screen bg-[#F6F8FB] flex items-center justify-center p-6">
         <div className="w-full max-w-md rounded-2xl bg-white border border-rose-200 p-6 text-center shadow-xs">
           <div className="mx-auto h-11 w-11 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center mb-3">
             <AlertCircle className="w-6 h-6" />
@@ -494,7 +513,7 @@ export function GuestMenuView({ storeIdentifier, mode, tableId }: GuestMenuViewP
           <button
             type="button"
             onClick={() => void fetchMenu(true)}
-            className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-slate-900 text-white px-4 py-2.5 text-xs font-bold cursor-pointer"
+            className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-slate-900 text-white px-4 min-h-[42px] text-xs font-bold cursor-pointer active:scale-[0.98] transition-transform"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             Thử tải lại
@@ -514,9 +533,9 @@ export function GuestMenuView({ storeIdentifier, mode, tableId }: GuestMenuViewP
     : 0;
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] pb-32 text-slate-900">
+    <div className="min-h-screen bg-[#F6F8FB] pb-32 text-slate-900 overflow-x-hidden">
       {/* Top Sticky Header */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 shadow-2xs">
+      <header className="sticky top-0 z-30 bg-white/92 backdrop-blur-md border-b border-[#E5E9F0] shadow-2xs">
         <div className="max-w-3xl mx-auto px-3.5 sm:px-5 pt-3 pb-2.5">
           <div className="flex items-center justify-between gap-2.5">
             <div className="min-w-0 flex items-center gap-2.5">
@@ -900,7 +919,7 @@ export function GuestMenuView({ storeIdentifier, mode, tableId }: GuestMenuViewP
           onClick={() => setCustomizingItem(null)}
         >
           <div
-            className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-white max-h-[88vh] overflow-y-auto p-4 sm:p-5 shadow-2xl"
+            className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-white max-h-[88vh] overflow-y-auto p-4 sm:p-5 pb-safe shadow-2xl animate-sheet-up"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100">
@@ -1070,7 +1089,7 @@ export function GuestMenuView({ storeIdentifier, mode, tableId }: GuestMenuViewP
           onClick={() => setCartOpen(false)}
         >
           <div
-            className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-white max-h-[92vh] flex flex-col shadow-2xl"
+            className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-white max-h-[92vh] pb-safe flex flex-col shadow-2xl animate-sheet-up"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-100">

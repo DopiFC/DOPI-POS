@@ -16,7 +16,6 @@ import {
   Minus,
   Pencil,
   Plus,
-  Printer,
   QrCode,
   Receipt,
   Search,
@@ -89,6 +88,8 @@ interface PosViewProps {
   onNotify: (kind: 'success' | 'info' | 'warning' | 'error' | 'order', title: string, description?: string) => void;
   focusTableId?: string | null;
   onFocusTableHandled?: () => void;
+  activeOnlineCount?: number;
+  onOpenOnlineTab?: () => void;
 }
 
 export function PosView({
@@ -99,6 +100,8 @@ export function PosView({
   onNotify,
   focusTableId,
   onFocusTableHandled,
+  activeOnlineCount = 0,
+  onOpenOnlineTab,
 }: PosViewProps) {
   const [selectedZone, setSelectedZone] = useState<string>('Tất cả');
   const [selectedTableId, setSelectedTableId] = useState<string | null>(null);
@@ -1089,10 +1092,34 @@ export function PosView({
 
     return (
       <div className="space-y-4 min-w-0">
+        {/* Mẫu 3 — Quick Switcher [Sơ đồ bàn] vs [Đơn Online & Giao hàng] */}
+        {onOpenOnlineTab && (
+          <div className="flex items-center gap-1.5 p-1 bg-white border border-[#E5E9F0] rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] w-full sm:w-auto sm:inline-flex">
+            <button
+              type="button"
+              className="flex-1 sm:flex-initial min-h-[38px] px-3.5 rounded-lg bg-[#0F172A] text-white text-xs font-semibold flex items-center justify-center gap-2 whitespace-nowrap shadow-2xs"
+            >
+              <UtensilsCrossed className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Sơ đồ bàn ({snapshot.tables.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenOnlineTab}
+              className="flex-1 sm:flex-initial min-h-[38px] px-3.5 rounded-lg text-slate-600 hover:bg-slate-50 hover:text-[#0F172A] text-xs font-semibold flex items-center justify-center gap-2 whitespace-nowrap transition-all active:scale-[0.98]"
+            >
+              <ShoppingBag className="w-3.5 h-3.5 text-[#2563EB] shrink-0" aria-hidden="true" />
+              <span>Đơn Online &amp; Giao hàng</span>
+              <span className="px-1.5 py-0.5 rounded-full bg-[#EFF6FF] text-[#2563EB] text-[11px] font-mono font-bold tabular-nums">
+                {activeOnlineCount}
+              </span>
+            </button>
+          </div>
+        )}
+
         {/* Mẫu 3 — Zone Filter (Row 1) & Live Counters + Quick Actions (Row 2) */}
         <div className="space-y-2.5">
           {/* Row 1: Smooth Horizontal-Scrolling Zone Tabs */}
-          <div className="flex items-center gap-1 p-1 bg-slate-100 border border-slate-200/70 rounded-xl overflow-x-auto no-scrollbar max-w-full">
+          <div className="flex items-center gap-1 p-1 bg-slate-100 border border-[#E5E9F0] rounded-xl overflow-x-auto no-scrollbar max-w-full">
             {zones.map((zone) => {
               const isSelected = selectedZone === zone;
               return (
@@ -1268,8 +1295,8 @@ export function PosView({
                   key={table.id}
                   className={`rounded-xl border bg-white overflow-hidden flex flex-col justify-between transition-all ${borderClass}`}
                 >
-                  {/* Crisp Top Accent Bar */}
-                  <div className={`h-1 w-full ${accentBg}`} aria-hidden="true" />
+                  {/* Crisp 3px Top Accent Bar */}
+                  <div className={`h-[3px] w-full ${accentBg}`} aria-hidden="true" />
 
                   <div className="p-3.5 flex-1 flex flex-col gap-3">
                     {/* Card Header: Table Name + Sitting Duration + Right-Aligned Subtotal */}
@@ -1399,7 +1426,7 @@ export function PosView({
                           setSelectedTableId(table.id);
                           setMobilePane('menu');
                         }}
-                        className="flex-1 h-9 px-2.5 rounded-lg border border-blue-200 bg-blue-50/75 hover:bg-blue-100/80 text-[#2563EB] text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
+                        className="flex-1 min-h-[42px] sm:h-9 px-2.5 rounded-xl sm:rounded-lg border border-blue-200 bg-blue-50/75 hover:bg-blue-100/80 text-[#2563EB] text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap transition-all active:scale-[0.98]"
                       >
                         <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                         <span>Gọi thêm</span>
@@ -1409,7 +1436,7 @@ export function PosView({
                         <button
                           type="button"
                           onClick={() => handleQuickCheckoutFromFloor(table)}
-                          className="flex-1 h-9 px-2.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                          className="flex-1 min-h-[42px] sm:h-9 px-2.5 rounded-xl sm:rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all active:scale-[0.98]"
                         >
                           <Receipt className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                           <span>Thu tiền</span>
@@ -1421,7 +1448,7 @@ export function PosView({
                             setSelectedTableId(table.id);
                             setMobilePane('ticket');
                           }}
-                          className="flex-1 h-9 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                          className="flex-1 min-h-[42px] sm:h-9 px-2.5 rounded-xl sm:rounded-lg border border-[#E5E9F0] bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all active:scale-[0.98]"
                         >
                           <Receipt className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                           <span>Xem phiếu</span>
@@ -1434,7 +1461,7 @@ export function PosView({
                           onClick={() => setQrModalTable(table)}
                           title={`Mã QR ${table.name}`}
                           aria-label={`Mã QR ${table.name}`}
-                          className="h-9 px-2.5 rounded-lg border border-blue-200 bg-white hover:bg-blue-50 text-[#2563EB] text-xs font-semibold flex items-center justify-center gap-1 shrink-0"
+                          className="min-h-[42px] sm:h-9 px-2.5 rounded-xl sm:rounded-lg border border-blue-200 bg-white hover:bg-blue-50 text-[#2563EB] text-xs font-semibold flex items-center justify-center gap-1 shrink-0 transition-all active:scale-[0.98]"
                         >
                           <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
                           <span className="hidden xl:inline">Mã QR</span>
@@ -1446,14 +1473,14 @@ export function PosView({
               );
             }
 
-            // Empty Table Card (Fintech Minimal white hairline card)
+            // Empty Table Card (Fintech Minimal 2.0 white hairline card)
             return (
               <div
                 key={table.id}
-                className={`rounded-xl border bg-white p-3.5 flex flex-col justify-between gap-3.5 transition-all shadow-[0_1px_2px_rgba(15,23,42,0.03)] min-w-0 ${
+                className={`rounded-xl border bg-white p-3.5 flex flex-col justify-between gap-3.5 transition-all shadow-[0_1px_2px_rgba(15,23,42,0.04)] min-w-0 ${
                   tablePendingQrs.length > 0
                     ? 'border-amber-400 shadow-[0_2px_10px_rgba(245,158,11,0.14)]'
-                    : 'border-[#E2E8F0] hover:border-slate-300'
+                    : 'border-[#E5E9F0] hover:border-slate-300'
                 }`}
               >
                 <div className="flex items-start justify-between gap-2 min-w-0">
@@ -1520,10 +1547,10 @@ export function PosView({
                       setSelectedTableId(table.id);
                       setMobilePane('menu');
                     }}
-                    className="flex-1 min-w-0 h-9 px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-[#0F172A] hover:text-white hover:border-[#0F172A] text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                    className="flex-1 min-w-0 min-h-[42px] sm:h-9 px-2.5 rounded-xl sm:rounded-lg border border-[#E5E9F0] bg-slate-50 hover:bg-[#0F172A] hover:text-white hover:border-[#0F172A] text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all active:scale-[0.98]"
                   >
                     <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span className="truncate">Mở bàn / Gọi món</span>
+                    <span className="truncate">Mở bàn</span>
                   </button>
 
                   {isOwner && (
@@ -1586,6 +1613,14 @@ export function PosView({
             store={snapshot.store}
             isProforma={receiptData.isProforma}
             onClose={() => setReceiptData(null)}
+          />
+        )}
+
+        {remoteConfigOpen && (
+          <RemoteOrderConfigModal
+            store={snapshot.store}
+            onClose={() => setRemoteConfigOpen(false)}
+            onNotify={(type, msg) => onNotify(type, msg)}
           />
         )}
       </div>
@@ -1889,9 +1924,9 @@ export function PosView({
               type="button"
               disabled={activeValidItems.length === 0}
               onClick={handleOpenProformaReceipt}
-              className="h-11 px-3.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+              className="min-h-[42px] sm:h-11 px-3.5 rounded-xl sm:rounded-lg border border-[#E5E9F0] bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all active:scale-[0.98]"
             >
-              <Printer className="w-4 h-4" aria-hidden="true" />
+              <Receipt className="w-4 h-4" aria-hidden="true" />
               <span>Tạm tính</span>
             </button>
             <button
@@ -1901,10 +1936,10 @@ export function PosView({
                 setMobilePane('menu');
                 openCheckout();
               }}
-              className="flex-1 min-w-[140px] h-11 rounded-lg bg-[#0F172A] hover:bg-slate-800 disabled:bg-slate-300 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+              className="flex-1 min-w-[140px] min-h-[42px] sm:h-11 rounded-xl sm:rounded-lg bg-[#0F172A] hover:bg-slate-800 disabled:bg-slate-300 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-all active:scale-[0.98]"
             >
               <Receipt className="w-4 h-4" aria-hidden="true" />
-              <span>Thanh toán &amp; In bill</span>
+              <span>Thanh toán &amp; Xuất bill</span>
             </button>
           </div>
         ) : (
@@ -2512,9 +2547,9 @@ export function PosView({
           role="dialog"
           aria-modal="true"
           aria-labelledby="checkout-modal-title"
-          className="fixed inset-0 z-[80] flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto"
+          className="fixed inset-0 z-[80] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto"
         >
-          <div className="w-full max-w-3xl bg-white border border-slate-200 rounded-xl shadow-[0_16px_48px_rgba(15,23,42,0.2)] overflow-hidden my-auto max-h-[92vh] flex flex-col">
+          <div className="w-full max-w-3xl bg-white border border-[#E5E9F0] rounded-t-2xl sm:rounded-xl shadow-[0_16px_48px_rgba(15,23,42,0.2)] overflow-hidden sm:my-auto max-h-[92vh] pb-safe flex flex-col animate-sheet-up sm:animate-none">
             <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-2 bg-[#0F172A] text-white shrink-0">
               <div className="min-w-0">
                 <h3 id="checkout-modal-title" className="text-[15px] font-bold truncate">

@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { Download, Printer, X } from 'lucide-react';
+import { Download, X } from 'lucide-react';
 import type { Order, OrderItem, StoreProfile } from '../types/pos';
 import {
   encodeCode39Bars,
@@ -168,7 +168,6 @@ export function ThermalReceiptModal({
   isProforma = false,
   onClose,
 }: ThermalReceiptProps) {
-  const [paperSize, setPaperSize] = useState<'standard' | 'k80' | 'k58'>('standard');
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState('');
   const receiptRef = useRef<HTMLDivElement | null>(null);
@@ -234,17 +233,14 @@ export function ThermalReceiptModal({
 
   const thankYouText = (store.receiptFooter || '').trim() || 'Cảm ơn quý khách! Hẹn gặp lại.';
 
-  const isCompactPaper = paperSize === 'k58';
-  const isK80 = paperSize === 'k80';
-
-  const baseFontPx = isCompactPaper ? 10.5 : isK80 ? 11.5 : 12.5;
-  const storeNamePx = isCompactPaper ? 14 : isK80 ? 15.5 : 17;
-  const titlePx = isCompactPaper ? 12.5 : isK80 ? 14 : 15;
-  const totalPx = isCompactPaper ? 14.5 : isK80 ? 16 : 18;
-  const logoSize = isCompactPaper ? 42 : isK80 ? 48 : 54;
-  const bodyPadX = isCompactPaper ? 12 : isK80 ? 16 : 22;
-  const bodyPadTop = isCompactPaper ? 12 : isK80 ? 16 : 20;
-  const bodyPadBottom = isCompactPaper ? 20 : isK80 ? 24 : 28;
+  const baseFontPx = 12.5;
+  const storeNamePx = 17;
+  const titlePx = 15;
+  const totalPx = 18;
+  const logoSize = 54;
+  const bodyPadX = 22;
+  const bodyPadTop = 20;
+  const bodyPadBottom = 28;
 
   async function handleDownloadPng() {
     if (!receiptRef.current) return;
@@ -308,73 +304,46 @@ export function ThermalReceiptModal({
       link.click();
       document.body.removeChild(link);
     } catch {
-      setDownloadError('Không thể tạo ảnh hóa đơn. Vui lòng thử In hoặc chụp màn hình.');
+      setDownloadError('Không thể tạo ảnh hóa đơn. Vui lòng thử lại hoặc chụp màn hình.');
     } finally {
       setDownloading(false);
     }
   }
-
-  const widthClass =
-    paperSize === 'k58'
-      ? 'w-[264px] receipt-k58'
-      : paperSize === 'k80'
-        ? 'w-[342px] receipt-k80'
-        : 'w-full max-w-[408px]';
 
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-labelledby="receipt-modal-title"
-      className="fixed inset-0 z-[85] flex items-center justify-center p-2.5 sm:p-4 bg-slate-900/60"
+      className="fixed inset-0 z-[85] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-900/60 backdrop-blur-xs"
     >
-      <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl shadow-[0_16px_48px_rgba(15,23,42,0.2)] overflow-hidden flex flex-col max-h-[94vh]">
+      <div className="w-full sm:max-w-lg bg-white border border-[#E5E9F0] rounded-t-2xl sm:rounded-xl shadow-[0_16px_48px_rgba(15,23,42,0.2)] overflow-hidden flex flex-col max-h-[94vh] animate-sheet-up">
         {/* Top Modal Header */}
-        <div className="flex items-center justify-between gap-2 px-4 sm:px-5 py-3.5 border-b border-slate-200 shrink-0 bg-white">
+        <div className="flex items-center justify-between gap-2 px-4 sm:px-5 py-3.5 border-b border-[#E5E9F0] shrink-0 bg-white">
           <div className="min-w-0">
             <h2 id="receipt-modal-title" className="text-[15px] font-bold text-[#0F172A] truncate">
-              {isProforma ? 'Phiếu tạm tính' : 'Xem & Xuất Hóa Đơn'}
+              {isProforma ? 'Phiếu tạm tính' : 'Hóa đơn điện tử'}
             </h2>
             <p className="text-[11px] text-[#64748B] truncate">
-              Café Thermal Pro · Hỗ trợ khổ Chuẩn / K80 / K58
+              Mẫu 2 · Café Thermal Pro · Lưu ảnh PNG sắc nét
             </p>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <div className="flex items-center p-0.5 bg-slate-100 rounded-lg text-[11px] font-semibold">
-              {[
-                { id: 'standard', label: 'Chuẩn' },
-                { id: 'k80', label: 'K80' },
-                { id: 'k58', label: 'K58' },
-              ].map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setPaperSize(opt.id as typeof paperSize)}
-                  className={`px-2 py-1 rounded-md transition-colors ${
-                    paperSize === opt.id ? 'bg-white text-[#0F172A] shadow-xs' : 'text-[#64748B]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Đóng xem trước hóa đơn"
-              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Đóng xem trước hóa đơn"
+            className="min-h-[38px] min-w-[38px] p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors shrink-0"
+          >
+            <X className="w-5 h-5" />
+          </button>
         </div>
 
         {/* Scrollable Preview Area (block container + generous bottom padding so footer is NEVER clipped) */}
-        <div className="flex-1 overflow-y-auto bg-[#EEF2F6] px-3 sm:px-6 pt-5 pb-12">
+        <div className="flex-1 overflow-y-auto bg-[#F1F5F9] px-3 sm:px-6 pt-5 pb-12">
           <div
             ref={receiptRef}
             id="dopi-thermal-receipt"
-            className={`mx-auto ${widthClass}`}
+            className="mx-auto w-full max-w-[408px]"
             style={{
               fontFamily: RECEIPT_FONT_STACK,
               fontSize: `${baseFontPx}px`,
@@ -557,9 +526,9 @@ export function ThermalReceiptModal({
                 }}
               >
                 <colgroup>
-                  <col style={{ width: isCompactPaper ? '50%' : '52%' }} />
-                  <col style={{ width: isCompactPaper ? '24%' : '23%' }} />
-                  <col style={{ width: isCompactPaper ? '26%' : '25%' }} />
+                  <col style={{ width: '52%' }} />
+                  <col style={{ width: '23%' }} />
+                  <col style={{ width: '25%' }} />
                 </colgroup>
                 <thead>
                   <tr>
@@ -941,7 +910,7 @@ export function ThermalReceiptModal({
                   </div>
                 )}
 
-                <ReceiptBarcodeSvg code={order.orderCode || 'DOPI0001'} compact={isCompactPaper} />
+                <ReceiptBarcodeSvg code={order.orderCode || 'DOPI0001'} compact={false} />
 
                 <div
                   style={{
@@ -969,24 +938,23 @@ export function ThermalReceiptModal({
           </div>
         )}
 
-        {/* Modal Footer Action Buttons */}
-        <div className="px-4 sm:px-5 py-3.5 border-t border-slate-200 bg-white flex flex-wrap items-center justify-end gap-2 shrink-0">
+        {/* Modal Footer Action Buttons (Digital-only: Download PNG & Close) */}
+        <div className="px-4 sm:px-5 py-3.5 border-t border-[#E5E9F0] bg-white flex flex-wrap items-center justify-end gap-2 shrink-0 pb-safe">
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[42px] sm:h-10 px-4 rounded-xl sm:rounded-lg border border-[#E5E9F0] bg-white hover:bg-slate-50 text-[#0F172A] text-xs font-semibold transition-all active:scale-[0.98]"
+          >
+            Đóng
+          </button>
           <button
             type="button"
             disabled={downloading}
             onClick={handleDownloadPng}
-            className="h-10 px-4 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[#0F172A] text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-60"
+            className="min-h-[42px] sm:h-10 px-4 rounded-xl sm:rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 transition-all active:scale-[0.98] disabled:opacity-60"
           >
             <Download className="w-4 h-4" aria-hidden="true" />
             <span>{downloading ? 'Đang xuất ảnh...' : 'Tải ảnh hóa đơn (PNG)'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="h-10 px-4 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
-          >
-            <Printer className="w-4 h-4" aria-hidden="true" />
-            <span>In hóa đơn</span>
           </button>
         </div>
       </div>
