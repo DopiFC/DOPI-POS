@@ -29,10 +29,10 @@ import type { AdminOverviewData } from '../services/backendTypes';
 import type { AuthSession, LicenseKey, LicenseKeyStatus, SystemAnnouncement } from '../types/pos';
 import {
   analyzeAndGroupUnusedKeys,
+  buildKeyRelayUrl,
   extractKeyCode,
   fetchKeyWarehouseStock,
   firestorePlanToRelayCode,
-  isUnusedLicenseKey,
   KEY_WAREHOUSE_PLANS,
   loadAdminSessionPin,
   resolveKeyPlanCode,
@@ -92,6 +92,11 @@ export function AdminKeyView({
   const [warehouseStock, setWarehouseStock] = useState<RelayKeyStock | null>(null);
   const [stockLoading, setStockLoading] = useState(false);
   const [stockError, setStockError] = useState('');
+  const [syncFeedback, setSyncFeedback] = useState<{
+    kind: 'success' | 'error';
+    title: string;
+    detail: string;
+  } | null>(null);
   const [adminPin, setAdminPin] = useState(() => loadAdminSessionPin());
   const [showPin, setShowPin] = useState(false);
   const [autoSyncBatch, setAutoSyncBatch] = useState(true);
@@ -286,22 +291,23 @@ export function AdminKeyView({
     }
   }
 
+  const syncAnalysis = useMemo(() => analyzeAndGroupUnusedKeys(data.keys), [data.keys]);
+
   const stats = useMemo(() => {
     const now = Date.now();
     const activeStores = data.stores.filter(
       (s) => Math.max(s.trialEndsAt, s.licenseEndsAt || 0) > now
     ).length;
     const activeKeys = data.keys.filter((k) => k.status === 'active');
-    const unusedKeys = data.keys.filter((k) => isUnusedLicenseKey(k));
     const estimatedRevenue = activeKeys.reduce((sum, k) => sum + (Number(k.priceVnd) || 0), 0);
     return {
       totalStores: data.stores.length,
       activeStores,
       activeKeyCount: activeKeys.length,
-      unusedKeyCount: unusedKeys.length,
+      unusedKeyCount: syncAnalysis.unusedCount,
       estimatedRevenue,
     };
-  }, [data]);
+  }, [data, syncAnalysis]);
 
   const filteredKeys = useMemo(() => {
     return data.keys.filter((k) => statusFilter === 'all' || k.status === statusFilter);
@@ -333,21 +339,29 @@ export function AdminKeyView({
     if (syncBusy) return;
     const cleanPin = adminPin.trim();
     if (!cleanPin) {
+      setSyncFeedback({
+        kind: 'error',
+        title: 'Chưa nhập Mã PIN Kho Key',
+        detail: 'Vui lòng nhập Mã PIN Kho Key (khớp với biến ADMIN_PIN trên Cloudflare Worker) trước khi bấm đồng bộ.',
+      });
       onNotify('warning', 'Vui lòng nhập Mã PIN Kho Key', 'Nhập Mã PIN vào ô bên cạnh trước khi đồng bộ lên Bot duyệt Key.');
       pinInputRef.current?.focus();
       return;
     }
 
-    const analysis = analyzeAndGroupUnusedKeys(data.keys);
+    const analysis = syncAnalysis;
     const totalMatched = analysis.matchedCount;
 
     if (analysis.unusedCount > 0 && totalMatched === 0) {
       console.log('[DOPI AdminKey Sync Debug] Sample unused key object:', analysis.sampleUnusedKey);
-      onNotify(
-        'error',
-        'Không gom được Key vào 1T / 3T / 6T / 1N',
-        `Tìm thấy ${analysis.unusedCount} Key chưa sử dụng trong Firestore nhưng không nhận diện được mã gói hoặc mã Key. Đã log mẫu 1 object Key ra Console để đối chiếu — đã chặn gửi mảng rỗng để tránh xóa kho.`
-      );
+      const sampleJson = JSON.stringify(analysis.sampleUnusedKey);
+      const errDetail = `Tìm thấy ${analysis.unusedCount} Key chưa sử dụng trong Firestore nhưng không nhận diện được gói (1T/3T/6T/1N) hoặc mã Key. Mẫu: ${sampleJson.slice(0, 140)}`;
+      setSyncFeedback({
+        kind: 'error',
+        title: 'Không gom được Key vào 1T / 3T / 6T / 1N (đã chặn ghi đè rỗng)',
+        detail: errDetail,
+      });
+      onNotify('error', 'Không gom được Key vào 1T / 3T / 6T / 1N', errDetail);
       return;
     }
 
@@ -356,6 +370,8 @@ export function AdminKeyView({
     }
 
     setSyncBusy(true);
+    setSyncFeedback(null);
+    const syncEndpoint = buildKeyRelayUrl('/api/admin/sync-keys');
     try {
       const res = await syncKeysToWarehouse({
         pin: cleanPin,
@@ -370,21 +386,41 @@ export function AdminKeyView({
       };
       setWarehouseStock(nextStock);
 
+      const returnedSum = nextStock['1T'] + nextStock['3T'] + nextStock['6T'] + nextStock['1N'];
+      if (totalMatched > 0 && returnedSum === 0) {
+        const warnDetail = `Worker (${syncEndpoint}) trả về HTTP ${res.httpStatus} nhưng stock vẫn là 0 (1T:0 · 3T:0 · 6T:0 · 1N:0) dù đã gửi ${totalMatched} Key. Vui lòng kiểm tra lại cấu hình KV binding trên Cloudflare Worker.`;
+        setSyncFeedback({
+          kind: 'error',
+          title: 'Worker phản hồi OK nhưng tồn kho vẫn bằng 0',
+          detail: warnDetail,
+        });
+        onNotify('error', 'Worker chưa lưu được tồn kho Key', warnDetail);
+        return;
+      }
+
       const skippedSuffix =
         analysis.unmatchedKeys.length > 0
-          ? ` (bỏ qua ${analysis.unmatchedKeys.length} Key chưa rõ gói — xem Console)`
+          ? ` · Bỏ qua ${analysis.unmatchedKeys.length} Key chưa rõ gói`
           : '';
+      const okDetail = `Đã đồng bộ qua ${syncEndpoint} (HTTP ${res.httpStatus}): 1T (${nextStock['1T']}) · 3T (${nextStock['3T']}) · 6T (${nextStock['6T']}) · 1N (${nextStock['1N']})${skippedSuffix}`;
+      setSyncFeedback({
+        kind: 'success',
+        title: `Đồng bộ thành công ${totalMatched} Key chưa sử dụng`,
+        detail: okDetail,
+      });
       onNotify(
         'success',
         `Đã đồng bộ ${totalMatched} Key chưa sử dụng lên kho bán tự động`,
         `1T: ${nextStock['1T']} · 3T: ${nextStock['3T']} · 6T: ${nextStock['6T']} · 1N: ${nextStock['1N']}${skippedSuffix}`
       );
     } catch (err) {
-      onNotify(
-        'error',
-        'Đồng bộ kho Key thất bại',
-        err instanceof Error ? err.message : 'Vui lòng kiểm tra lại Mã PIN Kho Key hoặc URL Worker.'
-      );
+      const errMsg = err instanceof Error ? err.message : 'Vui lòng kiểm tra lại Mã PIN Kho Key hoặc URL Worker.';
+      setSyncFeedback({
+        kind: 'error',
+        title: 'Đồng bộ kho Key thất bại',
+        detail: `${errMsg} (Endpoint: POST ${syncEndpoint})`,
+      });
+      onNotify('error', 'Đồng bộ kho Key thất bại', errMsg);
     } finally {
       setSyncBusy(false);
     }
@@ -407,6 +443,7 @@ export function AdminKeyView({
       const cleanPin = adminPin.trim();
 
       if (autoSyncBatch && cleanPin) {
+        const syncEndpoint = buildKeyRelayUrl('/api/admin/sync-keys');
         try {
           const syncRes = await syncKeysToWarehouse({
             pin: cleanPin,
@@ -424,18 +461,28 @@ export function AdminKeyView({
               [relayCode]: (prev?.[relayCode] ?? 0) + batchCodes.length,
             }));
           }
+          setSyncFeedback({
+            kind: 'success',
+            title: `Đã tạo & nạp ${batchCodes.length} Key gói ${relayCode} vào kho KV`,
+            detail: `Endpoint: ${syncEndpoint} (HTTP ${syncRes.httpStatus})${batchCodes.length === 1 ? ` · Key: ${batchCodes[0]}` : ''}`,
+          });
           onNotify(
             'success',
             `Đã tạo & nạp ${batchCodes.length} Key gói ${relayCode} vào kho bán tự động`,
             batchCodes.length === 1 ? `Mã Key: ${batchCodes[0]}` : undefined
           );
         } catch (syncErr) {
+          const syncMsg =
+            syncErr instanceof Error ? syncErr.message : 'Kiểm tra lại Mã PIN Kho Key hoặc kết nối Worker.';
+          setSyncFeedback({
+            kind: 'error',
+            title: `Đã tạo ${created.length} Key trong Firestore nhưng nạp kho KV thất bại`,
+            detail: `${syncMsg} (Endpoint: POST ${syncEndpoint})`,
+          });
           onNotify(
             'error',
             `Đã tạo ${created.length} Key trong Firestore nhưng nạp kho KV thất bại`,
-            syncErr instanceof Error
-              ? `${syncErr.message} — Kiểm tra lại Mã PIN Kho Key rồi bấm Đồng bộ lại.`
-              : 'Kiểm tra lại Mã PIN Kho Key hoặc kết nối Worker.'
+            `${syncMsg} — Kiểm tra lại Mã PIN Kho Key rồi bấm Đồng bộ lại.`
           );
         }
       } else {
@@ -523,9 +570,15 @@ export function AdminKeyView({
           <div className="flex items-start gap-3">
             <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
             <div className="space-y-1">
-              <p className="text-sm font-bold text-amber-950">Xác thực Email để mở khóa phân hệ Super Admin</p>
+              <p className="text-sm font-bold text-amber-950">
+                {isEmailUnverified
+                  ? 'Xác thực Email để mở khóa phân hệ Super Admin'
+                  : 'Không có quyền đọc dữ liệu Super Admin từ Firestore'}
+              </p>
               <p className="text-xs text-amber-800 leading-relaxed">
-                Bạn đang đăng nhập bằng Email &amp; Mật khẩu chưa xác thực. Để bảo vệ hệ thống License Key và dữ liệu toàn bộ cửa hàng, vui lòng xác thực nhanh bằng Google (1 chạm) hoặc xác thực qua email.
+                {isEmailUnverified
+                  ? 'Bạn đang đăng nhập bằng Email & Mật khẩu chưa xác thực. Để bảo vệ hệ thống License Key và dữ liệu toàn bộ cửa hàng, vui lòng xác thực nhanh bằng Google (1 chạm) hoặc xác thực qua email.'
+                  : 'Firestore từ chối quyền liệt kê license_keys / stores. Hãy kiểm tra bạn đã Publish file firestore.rules mới nhất trên Firebase Console và đăng nhập đúng tài khoản Admin (nhgb2605@gmail.com).'}
               </p>
             </div>
           </div>
@@ -655,7 +708,7 @@ export function AdminKeyView({
                   maxLength={2000}
                   value={annContent}
                   onChange={(e) => setAnnContent(e.target.value)}
-                  placeholder={'- Hỗ trợ cài giá bán riêng cho GrabFood, ShopeeFood, BeFood trên từng món.\n- Tối ưu lại mẫu hóa đơn sắc nét, không lệch phông.\n- Ưu đãi gói 3 tháng chỉ 199.000đ.'}
+                  placeholder={'- Hỗ trợ cài giá bán riêng cho GrabFood, ShopeeFood, BeFood trên từng món.\n- Tối ưu lại mẫu hóa đơn sắc nét, không lệch phông.\n- Ưu đãi gói 3 tháng chỉ 150.000đ.'}
                   className="w-full p-3 text-xs border border-slate-200 rounded-lg leading-relaxed focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
                 />
               </div>
@@ -865,6 +918,35 @@ export function AdminKeyView({
           </div>
         )}
 
+        {syncFeedback && (
+          <div
+            className={`p-3 rounded-xl border text-xs flex items-start justify-between gap-2.5 ${
+              syncFeedback.kind === 'error'
+                ? 'bg-[#FFF1F2] border-rose-200 text-rose-900'
+                : 'bg-[#ECFDF5] border-emerald-200 text-emerald-950'
+            }`}
+          >
+            <div className="min-w-0 space-y-0.5">
+              <p
+                className={`font-bold ${
+                  syncFeedback.kind === 'error' ? 'text-[#E11D48]' : 'text-[#059669]'
+                }`}
+              >
+                {syncFeedback.title}
+              </p>
+              <p className="leading-relaxed break-words">{syncFeedback.detail}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSyncFeedback(null)}
+              aria-label="Đóng thông báo đồng bộ"
+              className="p-1 rounded-md hover:bg-black/5 shrink-0"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {/* 4 Live Stock Cards (1T / 3T / 6T / 1N) */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           {KEY_WAREHOUSE_PLANS.map((plan) => {
@@ -921,6 +1003,25 @@ export function AdminKeyView({
               </div>
             );
           })}
+        </div>
+
+        {/* Firestore Ready-to-Sync Breakdown & Endpoint Visibility */}
+        <div className="px-3 py-2 rounded-lg bg-[#F6F8FB] border border-[#E5E9F0] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#64748B]">
+          <span className="font-mono tabular-nums">
+            Firestore sẵn sàng đồng bộ:{' '}
+            <strong className="text-[#0F172A]">
+              1T ({syncAnalysis.grouped['1T'].length}) · 3T ({syncAnalysis.grouped['3T'].length}) · 6T ({syncAnalysis.grouped['6T'].length}) · 1N ({syncAnalysis.grouped['1N'].length})
+            </strong>
+            {syncAnalysis.unmatchedKeys.length > 0 && (
+              <span className="text-[#E11D48] font-semibold">
+                {' '}
+                · {syncAnalysis.unmatchedKeys.length} Key chưa rõ gói
+              </span>
+            )}
+          </span>
+          <span className="font-mono truncate max-w-full">
+            {buildKeyRelayUrl('/api/admin/sync-keys')}
+          </span>
         </div>
 
         {/* PIN Input + Full Replace Sync Controls */}

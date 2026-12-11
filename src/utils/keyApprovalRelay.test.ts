@@ -30,19 +30,19 @@ test('KEY_APPROVAL_RELAY_URL and ADMIN_BANK_CONFIG match specification and gener
     'https://dopi-key-admin.dopipos.workers.dev/api/stock'
   );
 
-  const qrUrl = buildAdminVietQrImageUrl(299000, 'DPKEY8A92C');
+  const qrUrl = buildAdminVietQrImageUrl(150000, 'DPKEY8A92C');
   assert.equal(
     qrUrl,
-    'https://img.vietqr.io/image/MB%20BANK-868686806456-compact2.png?amount=299000&addInfo=DPKEY8A92C&accountName=NGUYEN%20HO%20GIA%20BAO'
+    'https://img.vietqr.io/image/MB%20BANK-868686806456-compact2.png?amount=150000&addInfo=DPKEY8A92C&accountName=NGUYEN%20HO%20GIA%20BAO'
   );
 });
 
 test('KEY_WAREHOUSE_PLANS maps 1T/3T/6T/1N seamlessly to Firestore 1M/3M/6M/1Y plans', () => {
   const byCode = new Map(KEY_WAREHOUSE_PLANS.map((p) => [p.code, p]));
   assert.equal(byCode.get('1T')?.priceVnd, 59000);
-  assert.equal(byCode.get('3T')?.priceVnd, 299000);
-  assert.equal(byCode.get('6T')?.priceVnd, 419000);
-  assert.equal(byCode.get('1N')?.priceVnd, 599000);
+  assert.equal(byCode.get('3T')?.priceVnd, 150000);
+  assert.equal(byCode.get('6T')?.priceVnd, 300000);
+  assert.equal(byCode.get('1N')?.priceVnd, 600000);
 
   assert.equal(firestorePlanToRelayCode('1M'), '1T');
   assert.equal(firestorePlanToRelayCode('3M'), '3T');
@@ -87,11 +87,19 @@ test('resolveKeyPlanCode accurately normalizes plan names, days, months, prices,
   assert.equal(resolveKeyPlanCode({ months: 6 }), '6T');
   assert.equal(resolveKeyPlanCode({ months: 12 }), '1N');
   assert.equal(resolveKeyPlanCode({ price: 59000 }), '1T');
+  assert.equal(resolveKeyPlanCode({ priceVnd: 150000 }), '3T');
+  assert.equal(resolveKeyPlanCode({ price: '150.000đ' }), '3T');
+  assert.equal(resolveKeyPlanCode({ price: 300000 }), '6T');
+  assert.equal(resolveKeyPlanCode({ priceVnd: 600000 }), '1N');
+  // Legacy prices continue resolving cleanly for backward compatibility
   assert.equal(resolveKeyPlanCode({ priceVnd: 299000 }), '3T');
-  assert.equal(resolveKeyPlanCode({ price: 419000 }), '6T');
+  assert.equal(resolveKeyPlanCode({ price: '59.000 đ' }), '1T');
+  assert.equal(resolveKeyPlanCode({ price_vnd: '419,000' }), '6T');
   assert.equal(resolveKeyPlanCode({ priceVnd: 599000 }), '1N');
-  assert.equal(resolveKeyPlanCode({ key: 'DOPI-3M-ABCD-9999' }), '3T');
+  assert.equal(resolveKeyPlanCode({ keyCode: 'DOPI-3M-ABCD-9999' }), '3T');
+  assert.equal(resolveKeyPlanCode({ plan_code: '6T' }), '6T');
   assert.equal(resolveKeyPlanCode({ code: 'CUSTOM-UNKNOWN' }), null);
+  assert.equal(isUnusedLicenseKey({ keyCode: 'K8', isUsed: true }), false);
 });
 
 test('groupUnusedKeysForRelay & analyzeAndGroupUnusedKeys support legacy schemas and flag unmatched keys', () => {
@@ -145,6 +153,11 @@ test('normalizeStockPayload safely parses stock, counts, and array buckets while
 test('syncKeysToWarehouse returns stock directly from response and throws HTTP status + data.error on failure', async () => {
   const originalFetch = globalThis.fetch;
   try {
+    await assert.rejects(
+      () => syncKeysToWarehouse({ pin: 'mật khẩu', mode: 'replace', keys: { '1T': ['A'] } }),
+      /ASCII/
+    );
+
     globalThis.fetch = async () =>
       new Response(JSON.stringify({ ok: true, synced: 22, stock: { '1T': 5, '3T': 10, '6T': 4, '1N': 3 } }), {
         status: 200,
@@ -158,6 +171,7 @@ test('syncKeysToWarehouse returns stock directly from response and throws HTTP s
     });
     assert.deepEqual(okRes.stock, { '1T': 5, '3T': 10, '6T': 4, '1N': 3 });
     assert.equal(okRes.syncedCount, 22);
+    assert.equal(okRes.httpStatus, 200);
 
     globalThis.fetch = async () =>
       new Response(JSON.stringify({ ok: false, error: 'Sai mã PIN Kho Key (ADMIN_PIN)' }), {

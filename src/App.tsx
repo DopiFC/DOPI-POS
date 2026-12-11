@@ -23,6 +23,8 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import dopiIcon from './assets/dopi-icon.png';
+import dopiLogo from './assets/dopi-logo.png';
 import { GuestMenuView } from './components/GuestMenuView';
 import { PublicOrderTrackView } from './components/PublicOrderTrackView';
 import { ToastContainer } from './components/ToastContainer';
@@ -215,8 +217,8 @@ function AppRouteGate() {
         <div className="min-h-screen bg-[#F6F8FB] p-4 sm:p-6 lg:p-8">
           <div className="max-w-4xl mx-auto space-y-5">
             <div className="fintech-card p-4 flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-[#0F172A] text-white flex items-center justify-center shrink-0">
-                <Coffee className="w-5 h-5" />
+              <div className="w-10 h-10 rounded-xl bg-white border border-slate-200 flex items-center justify-center shrink-0 p-1">
+                <img src={dopiIcon} alt="DOPI POS" className="w-full h-full object-contain" />
               </div>
               <div className="space-y-1.5">
                 <p className="text-sm font-bold text-[#0F172A]">Đang khởi động DOPI POS...</p>
@@ -798,8 +800,8 @@ function AppInner() {
         <div className="max-w-4xl mx-auto space-y-5">
           <div className="fintech-card p-4 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-[#0F172A] text-white flex items-center justify-center shrink-0">
-                <Coffee className="w-5 h-5" />
+              <div className="w-10 h-10 rounded-xl bg-white border border-slate-200 flex items-center justify-center shrink-0 p-1">
+                <img src={dopiIcon} alt="DOPI POS" className="w-full h-full object-contain" />
               </div>
               <div className="space-y-1.5">
                 <p className="text-sm font-bold text-[#0F172A]">Đang khởi động DOPI POS...</p>
@@ -874,8 +876,8 @@ function AppInner() {
         <div className="max-w-4xl mx-auto space-y-5">
           <div className="fintech-card p-4 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="w-10 h-10 rounded-xl bg-[#0F172A] text-white flex items-center justify-center shrink-0">
-                <Coffee className="w-5 h-5" />
+              <div className="w-10 h-10 rounded-xl bg-white border border-slate-200 flex items-center justify-center shrink-0 p-1">
+                <img src={dopiIcon} alt="DOPI POS" className="w-full h-full object-contain" />
               </div>
               <div className="min-w-0 space-y-1">
                 <p className="text-sm font-bold text-[#0F172A] truncate">Đang đồng bộ dữ liệu cửa hàng...</p>
@@ -931,15 +933,14 @@ function AppInner() {
     <div className="min-h-screen max-w-[100vw] overflow-x-hidden bg-[#F6F8FB] text-[#0F172A] flex">
       {/* DESKTOP FIXED SIDEBAR (240px Fintech Minimal 2.0 Light Surface) */}
       <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:fixed lg:inset-y-0 bg-white border-r border-[#E5E9F0] z-30">
-        <div className="px-4 py-4 border-b border-[#E5E9F0] shrink-0 space-y-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-[#0F172A] flex items-center justify-center shrink-0">
-              <Coffee className="w-4 h-4 text-white" aria-hidden="true" />
-            </div>
-            <div className="min-w-0">
-              <p className="text-sm font-extrabold tracking-tight text-slate-900 leading-none">DOPI POS</p>
-              <p className="text-[11px] text-slate-500 truncate mt-1">{snapshot.store.name}</p>
-            </div>
+        <div className="px-4 py-3.5 border-b border-[#E5E9F0] shrink-0 space-y-2.5">
+          <div className="space-y-1.5 min-w-0">
+            <img
+              src={dopiLogo}
+              alt="DOPI POS"
+              className="h-9 w-auto max-w-[172px] object-contain object-left select-none"
+            />
+            <p className="text-[11px] font-medium text-slate-500 truncate">{snapshot.store.name}</p>
           </div>
 
           {isOwner && snapshot.store.storeCode && (
@@ -1049,7 +1050,12 @@ function AppInner() {
         <header className="sticky top-0 z-20 bg-white/95 backdrop-blur-md border-b border-slate-200">
           {/* Row 1 (Mobile + Desktop) */}
           <div className="h-12 sm:h-14 px-4 sm:px-6 flex items-center justify-between gap-3 min-w-0">
-            <div className="min-w-0 flex-1 flex items-center gap-2.5">
+            <div className="min-w-0 flex-1 flex items-center gap-2">
+              <img
+                src={dopiIcon}
+                alt="DOPI POS"
+                className="lg:hidden w-6 h-6 sm:w-7 sm:h-7 rounded-md object-contain shrink-0 select-none"
+              />
               <h1 className="text-[15px] sm:text-base font-bold text-slate-900 truncate tracking-tight">
                 <span className="sm:hidden">{currentNavMeta?.shortLabel || 'DOPI POS'}</span>
                 <span className="hidden sm:inline">{currentNavMeta?.label || 'DOPI POS'}</span>

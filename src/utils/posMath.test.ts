@@ -524,13 +524,13 @@ test('partner delivery app pricing: channel price resolution, break-even markup 
   assert.equal(preview.grossProfit, 21250);
 });
 
-test('MASTER_PLANS pricing follows 3M = 199,000 VND with strictly decreasing monthly cost and Tính lương perks', () => {
+test('MASTER_PLANS pricing follows 59k / 150k / 300k / 600k VND with non-increasing monthly cost and Tính lương perks', () => {
   assert.equal(DOPI_INCOME_APP_URL, 'https://dopifc.github.io/Income/');
   const byId = new Map(MASTER_PLANS.map((p) => [p.id, p]));
-  assert.equal(byId.get('1M')?.priceVnd, 79000);
-  assert.equal(byId.get('3M')?.priceVnd, 199000);
-  assert.equal(byId.get('6M')?.priceVnd, 349000);
-  assert.equal(byId.get('1Y')?.priceVnd, 599000);
+  assert.equal(byId.get('1M')?.priceVnd, 59000);
+  assert.equal(byId.get('3M')?.priceVnd, 150000);
+  assert.equal(byId.get('6M')?.priceVnd, 300000);
+  assert.equal(byId.get('1Y')?.priceVnd, 600000);
 
   // 1M gets 5% discount (not free); 3M+ gets free 3-month Tính lương key
   assert.equal(byId.get('1M')?.incomeAppFree, false);
@@ -542,10 +542,11 @@ test('MASTER_PLANS pricing follows 3M = 199,000 VND with strictly decreasing mon
   const monthlyRates = MASTER_PLANS.map((p) => p.priceVnd / (p.durationDays / 30));
   for (let i = 1; i < monthlyRates.length; i += 1) {
     assert.ok(
-      monthlyRates[i] < monthlyRates[i - 1],
-      `Plan ${MASTER_PLANS[i].id} monthly rate must be cheaper than ${MASTER_PLANS[i - 1].id}`
+      monthlyRates[i] <= monthlyRates[i - 1],
+      `Plan ${MASTER_PLANS[i].id} monthly rate must not exceed ${MASTER_PLANS[i - 1].id}`
     );
   }
+  assert.ok(monthlyRates[1] < monthlyRates[0]);
 });
 
 test('resolveFirebaseConfig prioritizes VITE env vars and VITE_FIREBASE_CONFIG_JSON over local fallback', () => {

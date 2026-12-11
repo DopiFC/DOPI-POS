@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Coffee, LogOut, MailCheck, RefreshCw, Send, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, LogOut, MailCheck, RefreshCw, Send, ShieldCheck } from 'lucide-react';
+import dopiLogo from '../assets/dopi-logo.png';
 import { dopiBackend } from '../services/backend';
 import type { AuthSession } from '../types/pos';
 
@@ -91,10 +92,12 @@ export function EmailVerificationGate({
   return (
     <div className="min-h-screen max-w-[100vw] overflow-x-hidden bg-dot-grid flex flex-col items-center justify-center px-4 py-8 sm:py-12">
       <div className="w-full max-w-[460px] flex flex-col items-center text-center mb-5">
-        <div className="w-11 h-11 rounded-xl bg-[#0F172A] text-white flex items-center justify-center shadow-[0_4px_12px_rgba(15,23,42,0.16)]">
-          <Coffee className="w-5 h-5" aria-hidden="true" />
-        </div>
-        <h1 className="mt-3 text-xl font-bold tracking-tight text-slate-900">DOPI POS</h1>
+        <h1 className="sr-only">DOPI POS</h1>
+        <img
+          src={dopiLogo}
+          alt="DOPI POS — Bán hàng dễ dàng hơn"
+          className="h-12 sm:h-14 w-auto max-w-[230px] object-contain select-none"
+        />
       </div>
 
       <div className="w-full max-w-[460px] bg-white border border-slate-200 rounded-xl p-5 sm:p-7 shadow-[0_4px_24px_rgba(15,23,42,0.06)] space-y-5">

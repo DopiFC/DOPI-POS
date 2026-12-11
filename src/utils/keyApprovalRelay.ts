@@ -43,10 +43,10 @@ export const KEY_WAREHOUSE_PLANS: KeyWarehousePlan[] = [
     firestorePlanId: '3M',
     name: 'Gói 3 Tháng',
     durationDays: 90,
-    priceVnd: 299000,
-    pricePerMonthLabel: '99.700đ / tháng',
-    audience: 'Quán cà phê & trà sữa ổn định',
-    badge: 'Phổ biến',
+    priceVnd: 150000,
+    pricePerMonthLabel: '50.000đ / tháng',
+    audience: 'Quán cà phê & trà sữa tăng trưởng',
+    badge: 'Tiết kiệm 15%',
     badgeTone: 'blue',
   },
   {
@@ -54,10 +54,10 @@ export const KEY_WAREHOUSE_PLANS: KeyWarehousePlan[] = [
     firestorePlanId: '6M',
     name: 'Gói 6 Tháng',
     durationDays: 180,
-    priceVnd: 419000,
-    pricePerMonthLabel: '69.800đ / tháng',
+    priceVnd: 300000,
+    pricePerMonthLabel: '50.000đ / tháng',
     audience: 'Tối ưu chi phí vận hành nửa năm',
-    badge: 'Tiết kiệm',
+    badge: 'Phổ biến',
     badgeTone: 'emerald',
   },
   {
@@ -65,10 +65,10 @@ export const KEY_WAREHOUSE_PLANS: KeyWarehousePlan[] = [
     firestorePlanId: '1Y',
     name: 'Gói 1 Năm',
     durationDays: 365,
-    priceVnd: 599000,
-    pricePerMonthLabel: '49.900đ / tháng',
+    priceVnd: 600000,
+    pricePerMonthLabel: '50.000đ / tháng',
     audience: 'Hộ kinh doanh & nhà hàng chuyên nghiệp',
-    badge: 'Tiết kiệm nhất',
+    badge: 'Trọn gói 1 năm',
     badgeTone: 'amber',
     highlight: true,
   },
@@ -155,7 +155,7 @@ function getFirstString(rec: Record<string, unknown>, fields: string[]): string 
 export function extractKeyCode(keyObj: unknown): string {
   if (!keyObj || typeof keyObj !== 'object') return '';
   const rec = keyObj as Record<string, unknown>;
-  return getFirstString(rec, ['code', 'key', 'licenseKey', 'id']);
+  return getFirstString(rec, ['code', 'key', 'licenseKey', 'keyCode', 'license_key', 'id']);
 }
 
 export function isUnusedLicenseKey(keyObj: unknown): boolean {
@@ -163,7 +163,16 @@ export function isUnusedLicenseKey(keyObj: unknown): boolean {
   const rec = keyObj as Record<string, unknown>;
   if (!extractKeyCode(rec)) return false;
 
-  if (rec.used === true || rec.used === 'true' || rec.used === 1) return false;
+  if (
+    rec.used === true ||
+    rec.used === 'true' ||
+    rec.used === 1 ||
+    rec.isUsed === true ||
+    rec.isUsed === 'true' ||
+    rec.isUsed === 1
+  ) {
+    return false;
+  }
   if (rec.usedBy || rec.activatedBy || rec.activatedByEmail || rec.activatedByUid || rec.activatedAt || rec.activatedStoreId) {
     return false;
   }
@@ -209,7 +218,13 @@ function matchPlanText(rawText: string): RelayPlanCode | null {
 function parseNumericField(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value === 'string') {
-    const digits = value.replace(/[^\d.-]/g, '');
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    // Handle Vietnamese thousands separators like "299.000đ" or "299,000đ"
+    const normalizedSep = trimmed
+      .replace(/(\d)[.,](\d{3})(?!\d)/g, '$1$2')
+      .replace(/(\d)[.,](\d{3})(?!\d)/g, '$1$2');
+    const digits = normalizedSep.replace(/[^\d.-]/g, '');
     if (!digits) return null;
     const parsed = Number(digits);
     return Number.isFinite(parsed) ? parsed : null;
@@ -221,12 +236,15 @@ export function resolveKeyPlanCode(keyObj: unknown): RelayPlanCode | null {
   if (!keyObj || typeof keyObj !== 'object') return null;
   const rec = keyObj as Record<string, unknown>;
 
-  for (const field of ['planCode', 'planId', 'plan', 'package', 'planName', 'name', 'title']) {
+  for (const field of ['planCode', 'plan_code', 'planId', 'plan_id', 'plan', 'package', 'goi', 'planName', 'name', 'title']) {
     const rawVal = rec[field];
     if (typeof rawVal === 'string') {
       const matched = matchPlanText(rawVal);
       if (matched) return matched;
-    } else if (typeof rawVal === 'number' && (field === 'planCode' || field === 'planId' || field === 'plan' || field === 'package')) {
+    } else if (
+      typeof rawVal === 'number' &&
+      ['planCode', 'plan_code', 'planId', 'plan_id', 'plan', 'package', 'goi'].includes(field)
+    ) {
       const matched = matchPlanText(String(rawVal));
       if (matched) return matched;
     }
@@ -238,7 +256,7 @@ export function resolveKeyPlanCode(keyObj: unknown): RelayPlanCode | null {
   if (months === 6) return '6T';
   if (months === 12) return '1N';
 
-  const days = parseNumericField(rec.durationDays ?? rec.days ?? rec.duration);
+  const days = parseNumericField(rec.durationDays ?? rec.duration_days ?? rec.days ?? rec.duration);
   if (days !== null && days > 0) {
     if (days >= 28 && days <= 35) return '1T';
     if (days >= 85 && days <= 95) return '3T';
@@ -246,12 +264,12 @@ export function resolveKeyPlanCode(keyObj: unknown): RelayPlanCode | null {
     if (days >= 360 && days <= 370) return '1N';
   }
 
-  const price = parseNumericField(rec.price ?? rec.priceVnd ?? rec.amount);
+  const price = parseNumericField(rec.price ?? rec.priceVnd ?? rec.price_vnd ?? rec.amount);
   if (price !== null && price > 0) {
     if (price === 59000 || price === 79000) return '1T';
-    if (price === 299000 || price === 199000) return '3T';
-    if (price === 419000 || price === 349000) return '6T';
-    if (price === 599000) return '1N';
+    if (price === 150000 || price === 299000 || price === 199000) return '3T';
+    if (price === 300000 || price === 419000 || price === 349000) return '6T';
+    if (price === 600000 || price === 599000) return '1N';
   }
 
   const keyCode = extractKeyCode(rec).toUpperCase();
@@ -409,22 +427,40 @@ export function clearPendingKeyOrder(): void {
 
 async function readJsonSafe(res: Response): Promise<Record<string, unknown>> {
   try {
-    const json = await res.json();
-    return json && typeof json === 'object' ? (json as Record<string, unknown>) : {};
+    const rawText = await res.text();
+    if (!rawText) return {};
+    try {
+      const json = JSON.parse(rawText);
+      return json && typeof json === 'object' ? (json as Record<string, unknown>) : {};
+    } catch {
+      return { raw: rawText.slice(0, 160) };
+    }
   } catch {
     return {};
   }
 }
 
 export async function fetchKeyWarehouseStock(): Promise<RelayKeyStock> {
-  const res = await fetch(buildKeyRelayUrl('/api/stock'), {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  });
+  const endpointUrl = buildKeyRelayUrl('/api/stock');
+  let res: Response;
+  try {
+    res = await fetch(endpointUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+  } catch (netErr) {
+    const netMsg = netErr instanceof Error ? netErr.message : String(netErr || 'Network Error');
+    throw new Error(`Không kết nối được tới ${endpointUrl} (${netMsg}).`);
+  }
   const data = await readJsonSafe(res);
   if (!res.ok || data.ok === false) {
-    const err = typeof data.error === 'string' ? data.error : '';
-    throw new Error(err || `Không tải được tồn kho Key (HTTP ${res.status}).`);
+    const err =
+      (typeof data.error === 'string' && data.error.trim()) ||
+      (typeof data.message === 'string' && data.message.trim()) ||
+      (typeof data.raw === 'string' && data.raw.trim()) ||
+      '';
+    throw new Error(err ? `HTTP ${res.status}: ${err}` : `Không tải được tồn kho Key (HTTP ${res.status}).`);
   }
   return normalizeStockPayload(data);
 }
@@ -433,16 +469,20 @@ export async function syncKeysToWarehouse(params: {
   pin: string;
   mode: 'merge' | 'replace';
   keys: Partial<Record<RelayPlanCode, string[]>>;
-}): Promise<{ stock?: RelayKeyStock; syncedCount: number }> {
+}): Promise<{ stock?: RelayKeyStock; syncedCount: number; httpStatus: number; endpointUrl: string }> {
   const cleanPin = params.pin.trim();
   if (!cleanPin) {
     throw new Error('Vui lòng nhập Mã PIN Kho Key trước khi đồng bộ.');
+  }
+  if (/[^\x20-\x7E]/.test(cleanPin)) {
+    throw new Error('Mã PIN Kho Key không hợp lệ (chứa ký tự có dấu hoặc ký tự đặc biệt ngoài ASCII).');
   }
   const endpointUrl = buildKeyRelayUrl('/api/admin/sync-keys');
   let res: Response;
   try {
     res = await fetch(endpointUrl, {
       method: 'POST',
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
         'X-Admin-Pin': cleanPin,
@@ -463,6 +503,7 @@ export async function syncKeysToWarehouse(params: {
       (typeof data.error === 'string' && data.error.trim()) ||
       (typeof data.message === 'string' && data.message.trim()) ||
       (typeof data.detail === 'string' && data.detail.trim()) ||
+      (typeof data.raw === 'string' && data.raw.trim()) ||
       '';
     throw new Error(
       serverMsg
@@ -484,6 +525,8 @@ export async function syncKeysToWarehouse(params: {
   return {
     stock,
     syncedCount: typeof data.synced === 'number' ? data.synced : totalInput,
+    httpStatus: res.status,
+    endpointUrl,
   };
 }
 

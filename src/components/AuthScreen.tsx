@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { ArrowRight, CheckCircle2, Coffee, Hash, Smartphone, Store, UserCheck } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Hash, Smartphone, Store, UserCheck } from 'lucide-react';
+import dopiLogo from '../assets/dopi-logo.png';
 import { dopiBackend } from '../services/backend';
 import type { AuthSession } from '../types/pos';
 import { normalizeStoreCode } from '../utils/posMath';
@@ -140,13 +141,13 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
     <div className="min-h-screen max-w-[100vw] overflow-x-hidden bg-dot-grid flex flex-col items-center justify-center px-4 py-8 sm:py-12">
       {/* Centered Minimal Brand Header */}
       <div className="w-full max-w-[440px] flex flex-col items-center text-center mb-6">
-        <div className="w-11 h-11 rounded-xl bg-[#0F172A] text-white flex items-center justify-center shadow-[0_4px_12px_rgba(15,23,42,0.16)]">
-          <Coffee className="w-5 h-5" aria-hidden="true" />
-        </div>
-        <h1 className="mt-3.5 text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
-          DOPI POS
-        </h1>
-        <p className="mt-1 text-xs sm:text-[13px] text-slate-500">
+        <h1 className="sr-only">DOPI POS</h1>
+        <img
+          src={dopiLogo}
+          alt="DOPI POS — Bán hàng dễ dàng hơn"
+          className="h-14 sm:h-16 w-auto max-w-[260px] object-contain select-none"
+        />
+        <p className="mt-2 text-xs sm:text-[13px] text-slate-500">
           Quản trị bán hàng FnB thời gian thực · Chuẩn tài chính tối giản
         </p>
       </div>
