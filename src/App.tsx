@@ -1442,12 +1442,18 @@ function AppInner() {
         open={upgradeOpen || licenseLocked}
         locked={licenseLocked}
         storeId={snapshot.store.id}
+        storeName={snapshot.store.name}
         actor={session}
         onClose={() => setUpgradeOpen(false)}
         onSuccess={(planName) => {
           setUpgradeOpen(false);
           pushToast('success', `Kích hoạt thành công ${planName}`, 'Toàn bộ tính năng đã được mở khóa tức thì.');
         }}
+        onAutoActivated={(planName) => {
+          setUpgradeOpen(true);
+          pushToast('success', `Kích hoạt tự động thành công ${planName}`, 'Toàn bộ tính năng Master Business đã được mở khóa.');
+        }}
+        onNotify={pushToast}
       />
 
       {/* FINTECH MINIMAL TOAST NOTIFICATIONS */}

@@ -1,11 +1,14 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Ban,
   Check,
   Copy,
+  Database,
   Eye,
   EyeOff,
   KeyRound,
+  Loader2,
+  Lock,
   MailCheck,
   Megaphone,
   Pencil,
@@ -17,12 +20,23 @@ import {
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  UploadCloud,
   X,
 } from 'lucide-react';
 import { MASTER_PLANS } from '../config/firebaseConfig';
 import { dopiBackend } from '../services/backend';
 import type { AdminOverviewData } from '../services/backendTypes';
 import type { AuthSession, LicenseKeyStatus, SystemAnnouncement } from '../types/pos';
+import {
+  fetchKeyWarehouseStock,
+  firestorePlanToRelayCode,
+  groupUnusedKeysForRelay,
+  KEY_WAREHOUSE_PLANS,
+  loadAdminSessionPin,
+  saveAdminSessionPin,
+  syncKeysToWarehouse,
+  type RelayKeyStock,
+} from '../utils/keyApprovalRelay';
 import { formatDateTime, formatVnd } from '../utils/posMath';
 
 interface AdminKeyViewProps {
@@ -68,8 +82,44 @@ export function AdminKeyView({
   const [permissionBlocked, setPermissionBlocked] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
 
+  // Kho Key Bán Tự Động state (Admin PIN never hardcoded — read/stored strictly in sessionStorage)
+  const [warehouseStock, setWarehouseStock] = useState<RelayKeyStock | null>(null);
+  const [stockLoading, setStockLoading] = useState(false);
+  const [stockError, setStockError] = useState('');
+  const [adminPin, setAdminPin] = useState(() => loadAdminSessionPin());
+  const [showPin, setShowPin] = useState(false);
+  const [autoSyncBatch, setAutoSyncBatch] = useState(true);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const pinInputRef = useRef<HTMLInputElement | null>(null);
+
   const isEmailUnverified = dopiBackend.mode === 'firebase' && !session.emailVerified;
   const needsVerification = isEmailUnverified || permissionBlocked;
+
+  const loadWarehouseStock = useCallback(async () => {
+    setStockLoading(true);
+    setStockError('');
+    try {
+      const next = await fetchKeyWarehouseStock();
+      setWarehouseStock(next);
+    } catch (err) {
+      setStockError(
+        err instanceof Error ? err.message : 'Không kết nối được tới máy chủ Kho Key tự động.'
+      );
+    } finally {
+      setStockLoading(false);
+    }
+  }, []);
+
+  function handleAdminPinChange(val: string) {
+    setAdminPin(val);
+    saveAdminSessionPin(val);
+  }
+
+  useEffect(() => {
+    if (adminSection === 'keys') {
+      void loadWarehouseStock();
+    }
+  }, [adminSection, loadWarehouseStock]);
 
   useEffect(() => {
     if (isEmailUnverified) {
@@ -263,6 +313,46 @@ export function AdminKeyView({
     );
   }, [data.stores, storeSearch]);
 
+  async function handleFullSyncUnused() {
+    if (syncBusy) return;
+    const cleanPin = adminPin.trim();
+    if (!cleanPin) {
+      onNotify('warning', 'Vui lòng nhập Mã PIN Kho Key', 'Nhập Mã PIN vào ô bên cạnh trước khi đồng bộ lên Bot duyệt Key.');
+      pinInputRef.current?.focus();
+      return;
+    }
+
+    const grouped = groupUnusedKeysForRelay(data.keys);
+    const totalUnused = Object.values(grouped).reduce((sum, list) => sum + list.length, 0);
+
+    setSyncBusy(true);
+    try {
+      const res = await syncKeysToWarehouse({
+        pin: cleanPin,
+        mode: 'replace',
+        keys: grouped,
+      });
+      if (res.stock) {
+        setWarehouseStock(res.stock);
+      } else {
+        void loadWarehouseStock();
+      }
+      onNotify(
+        'success',
+        `Đã đồng bộ ${totalUnused} Key chưa sử dụng lên kho bán tự động`,
+        `1T: ${grouped['1T'].length} · 3T: ${grouped['3T'].length} · 6T: ${grouped['6T'].length} · 1N: ${grouped['1N'].length}`
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        'Đồng bộ kho Key thất bại',
+        err instanceof Error ? err.message : 'Vui lòng kiểm tra lại Mã PIN Kho Key.'
+      );
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
   async function handleGenerate(e: FormEvent) {
     e.preventDefault();
     const qty = Math.max(1, Math.min(20, Number(quantity) || 1));
@@ -274,10 +364,49 @@ export function AdminKeyView({
         note,
       });
       setNote('');
-      if (created.length === 1) {
-        onNotify('success', `Đã tạo Key ${created[0].code}`, `Gói ${planId} sẵn sàng gửi cho khách hàng.`);
+
+      const relayCode = firestorePlanToRelayCode(planId);
+      const cleanPin = adminPin.trim();
+
+      if (autoSyncBatch && cleanPin) {
+        try {
+          const syncRes = await syncKeysToWarehouse({
+            pin: cleanPin,
+            mode: 'merge',
+            keys: { [relayCode]: created.map((k) => k.code) },
+          });
+          if (syncRes.stock) {
+            setWarehouseStock(syncRes.stock);
+          } else {
+            void loadWarehouseStock();
+          }
+          onNotify(
+            'success',
+            `Đã tạo & nạp ${created.length} Key gói ${relayCode} vào kho bán tự động`,
+            created.length === 1 ? `Mã Key: ${created[0].code}` : undefined
+          );
+        } catch (syncErr) {
+          onNotify(
+            'warning',
+            `Đã tạo ${created.length} Key trong Firestore nhưng chưa nạp được kho KV`,
+            syncErr instanceof Error
+              ? `${syncErr.message} — Kiểm tra lại Mã PIN rồi bấm Đồng bộ lại.`
+              : 'Kiểm tra lại Mã PIN rồi bấm Đồng bộ lại.'
+          );
+        }
       } else {
-        onNotify('success', `Đã tạo hàng loạt ${created.length} License Key gói ${planId}`);
+        if (created.length === 1) {
+          onNotify('success', `Đã tạo Key ${created[0].code}`, `Gói ${planId} sẵn sàng gửi cho khách hàng.`);
+        } else {
+          onNotify('success', `Đã tạo hàng loạt ${created.length} License Key gói ${planId}`);
+        }
+        if (autoSyncBatch && !cleanPin) {
+          onNotify(
+            'info',
+            'Lưu ý: Chưa nhập Mã PIN Kho Key',
+            'Nhập Mã PIN ở khối Kho Key Bán Tự Động rồi bấm Đồng bộ lại để đưa lô Key này lên Bot duyệt Key.'
+          );
+        }
       }
     } catch (err) {
       onNotify('error', 'Không thể tạo Key', err instanceof Error ? err.message : undefined);
@@ -348,7 +477,7 @@ export function AdminKeyView({
 
       {/* Admin Sub-Navigation: License Keys vs Broadcast Announcements */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex p-1 bg-slate-100 rounded-xl border border-slate-200/70">
+        <div className="inline-flex max-w-full overflow-x-auto no-scrollbar p-1 bg-slate-100 rounded-xl border border-[#E5E9F0]">
           <button
             type="button"
             onClick={() => setAdminSection('keys')}
@@ -617,6 +746,147 @@ export function AdminKeyView({
         </div>
       </div>
 
+      {/* Kho Key Bán Tự Động (Cloudflare Worker KV Relay) */}
+      <div className="fintech-card p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#EFF6FF] text-[#2563EB] flex items-center justify-center shrink-0">
+              <Database className="w-4 h-4" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-[#0F172A]">
+                Kho Key Bán Tự Động (Đồng bộ lên Bot Duyệt Key)
+              </h2>
+              <p className="text-xs text-[#64748B] mt-0.5 leading-relaxed">
+                Tồn kho Key thực tế đang mở bán tự động qua VietQR + Telegram Admin. Cảnh báo khi gói còn &le; 3 Key.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={stockLoading}
+            onClick={() => void loadWarehouseStock()}
+            className="min-h-[38px] px-3 rounded-lg border border-[#E5E9F0] bg-white hover:bg-slate-50 text-xs font-semibold text-[#0F172A] inline-flex items-center gap-1.5 shrink-0 transition-all active:scale-[0.98] disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${stockLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <span>Làm mới tồn kho</span>
+          </button>
+        </div>
+
+        {stockError && (
+          <div className="p-3 rounded-xl bg-[#FFF1F2] border border-rose-200 text-xs text-[#E11D48] font-medium">
+            {stockError}
+          </div>
+        )}
+
+        {/* 4 Live Stock Cards (1T / 3T / 6T / 1N) */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {KEY_WAREHOUSE_PLANS.map((plan) => {
+            const count = warehouseStock ? warehouseStock[plan.code] : null;
+            const isOut = count !== null && count === 0;
+            const isLow = count !== null && count > 0 && count <= 3;
+            const cardTone = isOut
+              ? 'border-rose-200 bg-[#FFF1F2]/60'
+              : isLow
+                ? 'border-amber-300 bg-[#FFFBEB]/70'
+                : 'border-[#E5E9F0] bg-[#F6F8FB]';
+            const badgeCls = isOut
+              ? 'bg-[#FFF1F2] text-[#E11D48] border-rose-200'
+              : isLow
+                ? 'bg-[#FFFBEB] text-[#D97706] border-amber-200'
+                : 'bg-[#ECFDF5] text-[#059669] border-emerald-200';
+            const badgeText = isOut ? 'Hết Key' : isLow ? 'Sắp hết (≤3)' : 'Sẵn sàng';
+
+            return (
+              <div key={plan.code} className={`rounded-xl border p-3.5 space-y-2 transition-colors ${cardTone}`}>
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="px-2 py-0.5 rounded-md bg-[#0F172A] text-white font-mono text-[11px] font-bold">
+                    {plan.code}
+                  </span>
+                  {stockLoading && count === null ? (
+                    <span className="h-5 w-16 rounded-full skeleton-shimmer" />
+                  ) : count !== null ? (
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap ${badgeCls}`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          isOut ? 'bg-[#E11D48]' : isLow ? 'bg-[#D97706]' : 'bg-[#059669]'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span>{badgeText}</span>
+                    </span>
+                  ) : null}
+                </div>
+
+                <div>
+                  <p className="text-xs font-bold text-[#0F172A]">
+                    {plan.name} · <span className="font-mono tabular-nums">{formatVnd(plan.priceVnd)}</span>
+                  </p>
+                  <p
+                    className={`mt-1 text-xl font-extrabold font-mono tabular-nums ${
+                      isOut ? 'text-[#E11D48]' : isLow ? 'text-[#D97706]' : 'text-[#0F172A]'
+                    }`}
+                  >
+                    {count === null ? '—' : `${count} Key`}
+                  </p>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* PIN Input + Full Replace Sync Controls */}
+        <div className="pt-2 border-t border-[#E5E9F0] flex flex-col lg:flex-row lg:items-end justify-between gap-3">
+          <div className="flex-1 min-w-0 max-w-md">
+            <label htmlFor="admin-warehouse-pin" className="block text-xs font-semibold text-slate-700 mb-1">
+              Mã PIN Kho Key (chỉ lưu tạm trong phiên trình duyệt)
+            </label>
+            <div className="relative flex items-center">
+              <Lock className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none" aria-hidden="true" />
+              <input
+                id="admin-warehouse-pin"
+                ref={pinInputRef}
+                type={showPin ? 'text' : 'password'}
+                value={adminPin}
+                onChange={(e) => handleAdminPinChange(e.target.value)}
+                autoComplete="off"
+                placeholder="Nhập Mã PIN Kho Key để đồng bộ..."
+                className="w-full h-10 pl-9 pr-10 text-sm font-mono border border-[#E5E9F0] rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/15 focus:border-[#2563EB]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPin((v) => !v)}
+                aria-label={showPin ? 'Ẩn mã PIN' : 'Hiện mã PIN'}
+                className="absolute right-2 p-1.5 rounded-md text-slate-400 hover:text-slate-700"
+              >
+                {showPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={syncBusy || needsVerification}
+            onClick={() => void handleFullSyncUnused()}
+            className="min-h-[42px] sm:h-10 px-4 rounded-xl sm:rounded-lg bg-[#2563EB] hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition-all active:scale-[0.98]"
+          >
+            {syncBusy ? (
+              <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <UploadCloud className="w-4 h-4" aria-hidden="true" />
+            )}
+            <span>
+              {syncBusy
+                ? 'Đang đồng bộ kho...'
+                : `Đồng bộ lại toàn bộ Key chưa sử dụng (${stats.unusedKeyCount})`}
+            </span>
+          </button>
+        </div>
+      </div>
+
       {/* Key Generator Form */}
       <form
         onSubmit={handleGenerate}
@@ -638,11 +908,14 @@ export function AdminKeyView({
               onChange={(e) => setPlanId(e.target.value as typeof planId)}
               className="w-full h-10 px-3 text-xs border border-slate-200 rounded-lg bg-white"
             >
-              {MASTER_PLANS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} — {formatVnd(p.priceVnd)} ({p.durationDays} ngày)
-                </option>
-              ))}
+              {MASTER_PLANS.map((p) => {
+                const relayMatch = KEY_WAREHOUSE_PLANS.find((w) => w.firestorePlanId === p.id);
+                return (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({relayMatch?.code || p.id}) — {formatVnd(relayMatch?.priceVnd ?? p.priceVnd)} ({p.durationDays} ngày)
+                  </option>
+                );
+              })}
             </select>
           </div>
 
@@ -682,10 +955,20 @@ export function AdminKeyView({
               className="w-full h-10 px-4 rounded-lg bg-[#0F172A] hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
             >
               <Plus className="w-4 h-4" aria-hidden="true" />
-              <span>Tạo Key ngay</span>
+              <span>{busy ? 'Đang tạo...' : 'Tạo Key ngay'}</span>
             </button>
           </div>
         </div>
+
+        <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#0F172A] cursor-pointer pt-0.5">
+          <input
+            type="checkbox"
+            checked={autoSyncBatch}
+            onChange={(e) => setAutoSyncBatch(e.target.checked)}
+            className="w-4 h-4 accent-[#2563EB] rounded"
+          />
+          <span>Tự động nạp lô Key này vào kho bán tự động (dùng Mã PIN đã nhập ở trên)</span>
+        </label>
       </form>
 
       {/* License Keys Table + Mobile Cards */}
