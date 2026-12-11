@@ -78,7 +78,8 @@ export type RelayKeyStock = Record<RelayPlanCode, number>;
 
 export const PENDING_KEY_ORDER_STORAGE_KEY = 'dopi_pending_key_order';
 export const ADMIN_KEY_PIN_SESSION_KEY = 'dopi_admin_key_pin';
-export const KEY_ORDER_POLL_INTERVAL_MS = 3000;
+export const KEY_ORDER_POLL_INTERVAL_MS = 4000;
+export const KEY_ORDER_POLL_TIMEOUT_MS = 15 * 60 * 1000;
 
 export interface PendingKeyOrder {
   orderId: string;
@@ -573,15 +574,38 @@ export async function confirmKeyTransfer(orderId: string): Promise<void> {
   }
 }
 
+export function extractIssuedKeyFromOrderPayload(data: unknown): string | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const rec = data as Record<string, unknown>;
+  const nestedOrder =
+    rec.order && typeof rec.order === 'object' ? (rec.order as Record<string, unknown>) : null;
+  const candidates = [
+    rec.licenseKey,
+    rec.key,
+    rec.code,
+    nestedOrder?.licenseKey,
+    nestedOrder?.key,
+    nestedOrder?.code,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
 export async function fetchKeyOrderStatus(orderId: string): Promise<KeyOrderStatusResult> {
   const res = await fetch(
-    buildKeyRelayUrl(`/api/orders/status?orderId=${encodeURIComponent(orderId.trim())}`),
+    buildKeyRelayUrl(`/api/orders/status?orderId=${encodeURIComponent(orderId.trim())}&_t=${Date.now()}`),
     {
       method: 'GET',
+      cache: 'no-store',
       headers: { Accept: 'application/json' },
     }
   );
   const data = await readJsonSafe(res);
+  console.log('[KEY_POLL]', data);
   if (res.status === 404) {
     return { status: 'not_found', notFound: true };
   }
@@ -589,16 +613,11 @@ export async function fetchKeyOrderStatus(orderId: string): Promise<KeyOrderStat
     const err = typeof data.error === 'string' ? data.error : '';
     throw new Error(err || `Không kiểm tra được trạng thái đơn (HTTP ${res.status}).`);
   }
-  const statusStr = typeof data.status === 'string' ? data.status : 'pending';
-  const licenseKey =
-    typeof data.licenseKey === 'string'
-      ? data.licenseKey.trim()
-      : typeof data.key === 'string'
-        ? data.key.trim()
-        : undefined;
+  const statusStr = typeof data.status === 'string' ? data.status.trim() : 'pending';
+  const issuedKey = extractIssuedKeyFromOrderPayload(data);
   return {
     status: statusStr,
-    licenseKey: licenseKey || undefined,
+    licenseKey: issuedKey,
     planCode: typeof data.planCode === 'string' ? (data.planCode as RelayPlanCode) : undefined,
   };
 }

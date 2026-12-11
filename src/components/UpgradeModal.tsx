@@ -32,6 +32,7 @@ import {
   fetchKeyOrderStatus,
   fetchKeyWarehouseStock,
   KEY_ORDER_POLL_INTERVAL_MS,
+  KEY_ORDER_POLL_TIMEOUT_MS,
   KEY_WAREHOUSE_PLANS,
   loadPendingKeyOrder,
   savePendingKeyOrder,
@@ -79,11 +80,14 @@ export function UpgradeModal({
   const [stockError, setStockError] = useState('');
 
   const [savedPending, setSavedPending] = useState<PendingKeyOrder | null>(null);
+  const [checkingPendingOnOpen, setCheckingPendingOnOpen] = useState(false);
   const [activeOrder, setActiveOrder] = useState<PendingKeyOrder | null>(null);
   const [creatingPlanCode, setCreatingPlanCode] = useState<string | null>(null);
   const [qrImageError, setQrImageError] = useState(false);
 
   const [confirmingTransfer, setConfirmingTransfer] = useState(false);
+  const [manualChecking, setManualChecking] = useState(false);
+  const [pollTimedOut, setPollTimedOut] = useState(false);
   const [waitSeconds, setWaitSeconds] = useState(0);
   const [remindingCooldown, setRemindingCooldown] = useState(0);
   const [copiedField, setCopiedField] = useState<string | null>(null);
@@ -91,6 +95,8 @@ export function UpgradeModal({
   const [approvedKey, setApprovedKey] = useState('');
   const [approvedPlanName, setApprovedPlanName] = useState('');
   const [approvedExpiry, setApprovedExpiry] = useState<number>(0);
+  const [autoRedeeming, setAutoRedeeming] = useState(false);
+  const [autoRedeemSucceeded, setAutoRedeemSucceeded] = useState(false);
   const [autoRedeemError, setAutoRedeemError] = useState('');
   const [retryingRedeem, setRetryingRedeem] = useState(false);
   const [rejectedReason, setRejectedReason] = useState('');
@@ -142,18 +148,109 @@ export function UpgradeModal({
     }
   }, []);
 
+  const redeemApprovedLicenseKey = useCallback(
+    async (licenseKey: string, fallbackPlanName: string) => {
+      const cleanedKey = licenseKey.trim().toUpperCase();
+      if (!cleanedKey) return;
+
+      // Immediately stop polling, turn off spinners, and display the Key BEFORE Firestore activation
+      stopPolling();
+      setManualChecking(false);
+      setConfirmingTransfer(false);
+      setPollTimedOut(false);
+      setApprovedKey(cleanedKey);
+      setApprovedPlanName(fallbackPlanName);
+      setApprovedExpiry(0);
+      setAutoRedeemError('');
+      setAutoRedeemSucceeded(false);
+      setAutoRedeeming(true);
+      setStep('approved');
+
+      try {
+        const res = await dopiBackend.redeemLicenseKey(storeId, cleanedKey, actor);
+        setApprovedPlanName(res.planName);
+        setApprovedExpiry(res.expiresAt);
+        setAutoRedeemSucceeded(true);
+        setAutoRedeemError('');
+        clearPendingKeyOrder();
+        setSavedPending(null);
+        onAutoActivatedRef.current?.(res.planName, res.expiresAt);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Chưa tự động kích hoạt được Key.';
+        setAutoRedeemSucceeded(false);
+        setAutoRedeemError(msg);
+      } finally {
+        setAutoRedeeming(false);
+      }
+    },
+    [storeId, actor, stopPolling]
+  );
+
+  const redeemApprovedLicenseKeyRef = useRef(redeemApprovedLicenseKey);
+  useEffect(() => {
+    redeemApprovedLicenseKeyRef.current = redeemApprovedLicenseKey;
+  }, [redeemApprovedLicenseKey]);
+
   useEffect(() => {
     if (!open) {
       stopPolling();
       return;
     }
+    redeemingLockRef.current = false;
     setStep('select');
     setFlowError(null);
     setManualError(null);
+    setManualChecking(false);
+    setPollTimedOut(false);
     setQrImageError(false);
-    setSavedPending(loadPendingKeyOrder(storeId));
+
+    const pending = loadPendingKeyOrder(storeId);
+    setSavedPending(pending);
     void loadStock();
+
+    let cancelled = false;
+    if (pending?.orderId) {
+      setCheckingPendingOnOpen(true);
+      void (async () => {
+        try {
+          const res = await fetchKeyOrderStatus(pending.orderId);
+          if (cancelled) return;
+          if (res.status === 'approved' && res.licenseKey) {
+            if (redeemingLockRef.current) return;
+            redeemingLockRef.current = true;
+            setActiveOrder(pending);
+            await redeemApprovedLicenseKeyRef.current(res.licenseKey, pending.planName);
+            redeemingLockRef.current = false;
+            return;
+          }
+          if (res.status === 'rejected') {
+            clearPendingKeyOrder();
+            setSavedPending(null);
+            if (pending.phase === 'waiting') {
+              setActiveOrder(pending);
+              setRejectedReason(
+                'Admin chưa nhận được giao dịch khớp với mã đơn này. Nếu bạn đã chuyển khoản thành công, vui lòng bấm nút Zalo bên dưới kèm ảnh biên lai để được hỗ trợ cấp Key ngay lập tức.'
+              );
+              setStep('rejected');
+            }
+            return;
+          }
+          if (res.notFound && pending.phase === 'waiting') {
+            clearPendingKeyOrder();
+            setSavedPending(null);
+          }
+        } catch {
+          // Keep pending order banner available so customer can resume or retry manually
+        } finally {
+          if (!cancelled) setCheckingPendingOnOpen(false);
+        }
+      })();
+    } else {
+      setCheckingPendingOnOpen(false);
+    }
+
     return () => {
+      cancelled = true;
       stopPolling();
     };
   }, [open, storeId, loadStock, stopPolling]);
@@ -171,28 +268,7 @@ export function UpgradeModal({
     return () => window.clearInterval(timer);
   }, [open, step]);
 
-  const redeemApprovedLicenseKey = useCallback(
-    async (licenseKey: string, fallbackPlanName: string) => {
-      const cleanedKey = licenseKey.trim().toUpperCase();
-      setApprovedKey(cleanedKey);
-      setAutoRedeemError('');
-      try {
-        const res = await dopiBackend.redeemLicenseKey(storeId, cleanedKey, actor);
-        setApprovedPlanName(res.planName);
-        setApprovedExpiry(res.expiresAt);
-        setStep('approved');
-        onAutoActivatedRef.current?.(res.planName, res.expiresAt);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Chưa tự động kích hoạt được Key.';
-        setApprovedPlanName(fallbackPlanName);
-        setAutoRedeemError(msg);
-        setStep('approved');
-      }
-    },
-    [storeId, actor]
-  );
-
-  // Real-time status polling every 3s while waiting for Admin Telegram approval
+  // Real-time anti-cache status polling every 4s (auto-stops after 15 minutes)
   useEffect(() => {
     stopPolling();
     if (!open || step !== 'waiting' || !activeOrder?.orderId) return;
@@ -200,6 +276,8 @@ export function UpgradeModal({
     let cancelled = false;
     const orderId = activeOrder.orderId;
     const fallbackPlanName = activeOrder.planName;
+    const pollStartedAt = Date.now();
+    setPollTimedOut(false);
 
     const checkOnce = async () => {
       if (cancelled || redeemingLockRef.current) return;
@@ -221,9 +299,7 @@ export function UpgradeModal({
         if (res.status === 'approved' && res.licenseKey) {
           redeemingLockRef.current = true;
           stopPolling();
-          clearPendingKeyOrder();
-          setSavedPending(null);
-          await redeemApprovedLicenseKey(res.licenseKey, fallbackPlanName);
+          await redeemApprovedLicenseKeyRef.current(res.licenseKey, fallbackPlanName);
           redeemingLockRef.current = false;
           return;
         }
@@ -238,12 +314,19 @@ export function UpgradeModal({
           setStep('rejected');
         }
       } catch {
-        // Silent retry on next 3s tick
+        // Silent retry on next 4s tick
       }
     };
 
     void checkOnce();
     pollIntervalRef.current = window.setInterval(() => {
+      if (Date.now() - pollStartedAt >= KEY_ORDER_POLL_TIMEOUT_MS) {
+        stopPolling();
+        if (!cancelled) {
+          setPollTimedOut(true);
+        }
+        return;
+      }
       void checkOnce();
     }, KEY_ORDER_POLL_INTERVAL_MS);
 
@@ -251,7 +334,7 @@ export function UpgradeModal({
       cancelled = true;
       stopPolling();
     };
-  }, [open, step, activeOrder?.orderId, activeOrder?.planName, stopPolling, redeemApprovedLicenseKey]);
+  }, [open, step, activeOrder?.orderId, activeOrder?.planName, stopPolling]);
 
   if (!open) return null;
 
@@ -371,8 +454,60 @@ export function UpgradeModal({
     }
   }
 
+  async function handleCheckStatusNow() {
+    if (!activeOrder?.orderId || manualChecking || redeemingLockRef.current) return;
+    setManualChecking(true);
+    setPollTimedOut(false);
+    try {
+      const res = await fetchKeyOrderStatus(activeOrder.orderId);
+      if (res.notFound) {
+        stopPolling();
+        clearPendingKeyOrder();
+        setSavedPending(null);
+        setRejectedReason(
+          'Mã đơn này đã hết hạn hoặc không còn tồn tại trên hệ thống. Nếu bạn đã chuyển khoản, hãy bấm nút Zalo bên dưới kèm ảnh biên lai để Admin cấp Key ngay.'
+        );
+        setStep('rejected');
+        return;
+      }
+
+      if (res.status === 'approved' && res.licenseKey) {
+        redeemingLockRef.current = true;
+        stopPolling();
+        await redeemApprovedLicenseKeyRef.current(res.licenseKey, activeOrder.planName);
+        redeemingLockRef.current = false;
+        return;
+      }
+
+      if (res.status === 'rejected') {
+        stopPolling();
+        clearPendingKeyOrder();
+        setSavedPending(null);
+        setRejectedReason(
+          'Admin chưa nhận được giao dịch khớp với mã đơn này. Nếu bạn đã chuyển khoản thành công, vui lòng bấm nút Zalo bên dưới kèm ảnh biên lai để được hỗ trợ cấp Key ngay lập tức.'
+        );
+        setStep('rejected');
+        return;
+      }
+
+      notify(
+        'info',
+        'Đơn vẫn đang chờ duyệt',
+        'Nếu Admin vừa bấm Duyệt trên Telegram, hệ thống có thể cần thêm vài giây để đồng bộ — vui lòng bấm kiểm tra lại.'
+      );
+    } catch (err) {
+      notify(
+        'error',
+        'Chưa kiểm tra được trạng thái đơn',
+        err instanceof Error ? err.message : 'Vui lòng thử lại sau vài giây.'
+      );
+    } finally {
+      setManualChecking(false);
+    }
+  }
+
   async function handleRetryAutoRedeem() {
-    if (!approvedKey || retryingRedeem) return;
+    if (!approvedKey || retryingRedeem || autoRedeeming) return;
     setRetryingRedeem(true);
     await redeemApprovedLicenseKey(approvedKey, approvedPlanName);
     setRetryingRedeem(false);
@@ -424,7 +559,9 @@ export function UpgradeModal({
                 : step === 'waiting'
                   ? 'Đang chờ Admin xác nhận giao dịch'
                   : step === 'approved'
-                    ? 'Kích hoạt Master Business thành công!'
+                    ? autoRedeemSucceeded
+                      ? 'Kích hoạt Master Business thành công!'
+                      : 'Admin đã duyệt & cấp Key thành công!'
                     : step === 'rejected'
                       ? 'Chưa đối soát được giao dịch'
                       : locked
@@ -478,7 +615,11 @@ export function UpgradeModal({
                     </p>
                     <p className="text-xs text-slate-600 font-mono tabular-nums">
                       {savedPending.planName} · {formatVnd(savedPending.amount)} ·{' '}
-                      {savedPending.phase === 'waiting' ? 'Đang chờ duyệt' : 'Chờ chuyển khoản'}
+                      {checkingPendingOnOpen
+                        ? 'Đang tự động kiểm tra trạng thái...'
+                        : savedPending.phase === 'waiting'
+                          ? 'Đang chờ duyệt'
+                          : 'Chờ chuyển khoản'}
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -888,22 +1029,35 @@ export function UpgradeModal({
           {step === 'waiting' && activeOrder && (
             <div className="max-w-lg mx-auto py-3 text-center space-y-5">
               <div className="mx-auto w-16 h-16 rounded-2xl bg-[#EFF6FF] border border-blue-200 flex items-center justify-center text-[#2563EB] relative">
-                <Loader2 className="w-8 h-8 animate-spin" aria-hidden="true" />
+                {pollTimedOut ? (
+                  <Clock className="w-8 h-8 text-[#D97706]" aria-hidden="true" />
+                ) : (
+                  <Loader2 className="w-8 h-8 animate-spin" aria-hidden="true" />
+                )}
               </div>
 
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FFFBEB] border border-amber-200 text-[#D97706] text-xs font-bold tabular-nums">
                   <Clock className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Đang chờ duyệt · {formatElapsedWait(waitSeconds)}</span>
+                  <span>
+                    {pollTimedOut ? 'Tạm dừng tự động kiểm tra (15 phút)' : `Đang chờ duyệt · ${formatElapsedWait(waitSeconds)}`}
+                  </span>
                 </div>
                 <h3 className="text-base sm:text-lg font-extrabold text-[#0F172A]">
                   Đơn {activeOrder.orderId} đang chờ Admin xác nhận
                 </h3>
                 <p className="text-xs text-[#64748B] leading-relaxed">
-                  Admin đã nhận thông báo trên Telegram. Ngay khi bấm duyệt, phần mềm sẽ tự động kích hoạt gói{' '}
-                  <strong className="text-[#0F172A]">{activeOrder.planName}</strong> cho quán của bạn (kiểm tra tự động mỗi 3 giây).
+                  Admin đã nhận thông báo trên Telegram. Ngay khi bấm duyệt, phần mềm sẽ hiển thị Key và tự động kích hoạt gói{' '}
+                  <strong className="text-[#0F172A]">{activeOrder.planName}</strong> (kiểm tra tự động mỗi 4 giây, tối đa 15 phút).
                 </p>
               </div>
+
+              {pollTimedOut && (
+                <div className="p-3 rounded-xl bg-[#FFFBEB] border border-amber-200 text-xs text-amber-900 leading-relaxed">
+                  Đã hết 15 phút kiểm tra tự động. Nếu Admin đã bấm Duyệt trên Telegram, hãy bấm nút{' '}
+                  <strong>Tôi đã được duyệt — Kiểm tra ngay</strong> bên dưới hoặc liên hệ Zalo để đối soát.
+                </div>
+              )}
 
               <div className="p-3.5 rounded-xl bg-[#F6F8FB] border border-[#E5E9F0] flex items-center justify-between gap-2 text-xs">
                 <div className="text-left min-w-0">
@@ -914,6 +1068,22 @@ export function UpgradeModal({
                   {formatVnd(activeOrder.amount)}
                 </span>
               </div>
+
+              <button
+                type="button"
+                disabled={manualChecking}
+                onClick={() => void handleCheckStatusNow()}
+                className="w-full min-h-[44px] px-4 rounded-xl bg-[#0F172A] hover:bg-slate-800 disabled:opacity-60 text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 shadow-xs transition-all active:scale-[0.98]"
+              >
+                {manualChecking ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
+                )}
+                <span>
+                  {manualChecking ? 'Đang kiểm tra trạng thái...' : 'Tôi đã được duyệt — Kiểm tra ngay'}
+                </span>
+              </button>
 
               <div className="flex flex-col sm:flex-row items-center gap-2.5">
                 <button
@@ -951,7 +1121,7 @@ export function UpgradeModal({
             </div>
           )}
 
-          {/* STEP 4: APPROVED & AUTO-ACTIVATED CONGRATULATIONS */}
+          {/* STEP 4: ISSUED KEY DISPLAY (IMMEDIATE) + FIRESTORE AUTO-ACTIVATION STATUS */}
           {step === 'approved' && (
             <div className="max-w-lg mx-auto py-3 text-center space-y-5">
               <div className="mx-auto w-16 h-16 rounded-2xl bg-[#ECFDF5] border border-emerald-200 flex items-center justify-center text-[#059669]">
@@ -960,34 +1130,18 @@ export function UpgradeModal({
 
               <div className="space-y-1.5">
                 <h3 className="text-lg sm:text-xl font-extrabold text-[#0F172A]">
-                  Kích hoạt Master Business thành công!
+                  Admin đã duyệt &amp; cấp Key thành công!
                 </h3>
                 <p className="text-xs sm:text-sm text-[#64748B]">
-                  {approvedPlanName || 'Gói Master Business'} đã được kích hoạt tự động cho cửa hàng của bạn.
+                  {approvedPlanName || 'Gói Master Business'} — Hãy lưu lại mã License Key bên dưới.
                 </p>
               </div>
 
-              {autoRedeemError && (
-                <div className="p-3.5 rounded-xl bg-[#FFFBEB] border border-amber-200 text-left space-y-2">
-                  <p className="text-xs font-semibold text-amber-900">
-                    Admin đã cấp Key bên dưới nhưng thiết bị gặp gián đoạn khi tự động kích hoạt ({autoRedeemError}). Vui lòng bấm kích hoạt lại hoặc copy mã Key bên dưới:
-                  </p>
-                  <button
-                    type="button"
-                    disabled={retryingRedeem}
-                    onClick={() => void handleRetryAutoRedeem()}
-                    className="h-9 px-3.5 rounded-lg bg-[#0F172A] text-white text-xs font-semibold inline-flex items-center gap-1.5"
-                  >
-                    {retryingRedeem && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    <span>Thử kích hoạt lại ngay</span>
-                  </button>
-                </div>
-              )}
-
+              {/* Issued Key Card — Always visible immediately regardless of Firestore activation status */}
               <div className="p-4 rounded-xl bg-[#F6F8FB] border border-[#E5E9F0] space-y-2.5 text-left">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-                    Mã License Key biên lai
+                    Mã License Key của bạn
                   </span>
                   {approvedExpiry > 0 && (
                     <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#059669] tabular-nums">
@@ -998,7 +1152,7 @@ export function UpgradeModal({
                 </div>
 
                 <div className="flex items-center justify-between gap-2 p-3 rounded-lg bg-white border border-[#E5E9F0]">
-                  <span className="font-mono font-extrabold text-sm sm:text-base text-[#0F172A] break-all">
+                  <span className="font-mono font-extrabold text-sm sm:text-base text-[#0F172A] break-all select-all">
                     {approvedKey}
                   </span>
                   <button
@@ -1007,19 +1161,85 @@ export function UpgradeModal({
                     className="h-8 px-3 rounded-lg bg-[#EFF6FF] hover:bg-blue-100 text-[#2563EB] text-xs font-semibold inline-flex items-center gap-1 shrink-0"
                   >
                     {copiedField === 'approvedKey' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedField === 'approvedKey' ? 'Đã chép' : 'Copy'}</span>
+                    <span>{copiedField === 'approvedKey' ? 'Đã chép' : 'Copy Key'}</span>
                   </button>
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={onClose}
-                className="w-full min-h-[46px] px-5 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-white text-sm font-bold flex items-center justify-center gap-2 transition-all active:scale-[0.98]"
-              >
-                <CheckCircle2 className="w-4 h-4 text-emerald-400" aria-hidden="true" />
-                <span>Hoàn tất &amp; Bắt đầu bán hàng</span>
-              </button>
+              {/* Firestore Activation Feedback */}
+              {autoRedeemSucceeded && (
+                <div className="p-3.5 rounded-xl bg-[#ECFDF5] border border-emerald-200 text-left flex items-start gap-2.5">
+                  <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="text-xs space-y-0.5">
+                    <p className="font-bold text-[#059669]">
+                      Đã tự động kích hoạt Master Business thành công!
+                    </p>
+                    {approvedExpiry > 0 && (
+                      <p className="text-emerald-900 font-mono tabular-nums">
+                        Ngày hết hạn mới: {formatDateTime(approvedExpiry)}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {autoRedeeming && !autoRedeemSucceeded && (
+                <div className="p-3 rounded-xl bg-[#EFF6FF] border border-blue-200 text-xs font-semibold text-[#2563EB] flex items-center justify-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                  <span>Đang tự động kích hoạt Key vào tài khoản cửa hàng...</span>
+                </div>
+              )}
+
+              {autoRedeemError && !autoRedeemSucceeded && !autoRedeeming && (
+                <div className="p-3.5 rounded-xl bg-[#FFFBEB] border border-amber-200 text-left space-y-2.5">
+                  <div className="space-y-1">
+                    <p className="text-xs font-bold text-[#D97706]">
+                      Chưa tự động kích hoạt được lên hệ thống
+                    </p>
+                    <p className="text-xs text-amber-950 leading-relaxed">
+                      Lý do: {autoRedeemError}. Mã Key ở trên vẫn còn nguyên — bạn có thể bấm nút bên dưới để kích hoạt lại hoặc Copy Key dán thủ công.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={retryingRedeem}
+                      onClick={() => void handleRetryAutoRedeem()}
+                      className="min-h-[38px] px-4 rounded-lg bg-[#0F172A] hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      {retryingRedeem ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <KeyRound className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+                      )}
+                      <span>{retryingRedeem ? 'Đang kích hoạt...' : 'Kích hoạt Key này ngay'}</span>
+                    </button>
+                    {locked && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setKeyCode(approvedKey);
+                          setStep('select');
+                        }}
+                        className="min-h-[38px] px-3 rounded-lg border border-amber-300 bg-white hover:bg-amber-100/50 text-amber-950 text-xs font-semibold"
+                      >
+                        Mở ô nhập thủ công
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {(!locked || autoRedeemSucceeded) && (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="w-full min-h-[46px] px-5 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-white text-sm font-bold flex items-center justify-center gap-2 transition-all active:scale-[0.98]"
+                >
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                  <span>Hoàn tất &amp; Bắt đầu bán hàng</span>
+                </button>
+              )}
             </div>
           )}
 

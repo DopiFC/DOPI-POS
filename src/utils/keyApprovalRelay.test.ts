@@ -5,11 +5,15 @@ import {
   analyzeAndGroupUnusedKeys,
   buildAdminVietQrImageUrl,
   buildKeyRelayUrl,
+  extractIssuedKeyFromOrderPayload,
   extractKeyCode,
+  fetchKeyOrderStatus,
   firestorePlanToRelayCode,
   groupUnusedKeysForRelay,
   isUnusedLicenseKey,
   KEY_APPROVAL_RELAY_URL,
+  KEY_ORDER_POLL_INTERVAL_MS,
+  KEY_ORDER_POLL_TIMEOUT_MS,
   KEY_WAREHOUSE_PLANS,
   normalizeStockPayload,
   relayCodeToFirestorePlan,
@@ -185,5 +189,49 @@ test('syncKeysToWarehouse returns stock directly from response and throws HTTP s
     );
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('fetchKeyOrderStatus enforces anti-cache _t + no-store, logs [KEY_POLL], and extracts licenseKey/key/code', async () => {
+  assert.equal(KEY_ORDER_POLL_INTERVAL_MS, 4000);
+  assert.equal(KEY_ORDER_POLL_TIMEOUT_MS, 15 * 60 * 1000);
+
+  assert.equal(extractIssuedKeyFromOrderPayload({ status: 'approved', licenseKey: 'DOPI-1M-AAAA-1111' }), 'DOPI-1M-AAAA-1111');
+  assert.equal(extractIssuedKeyFromOrderPayload({ status: 'approved', key: 'DOPI-3M-BBBB-2222' }), 'DOPI-3M-BBBB-2222');
+  assert.equal(extractIssuedKeyFromOrderPayload({ status: 'approved', code: 'DOPI-6M-CCCC-3333' }), 'DOPI-6M-CCCC-3333');
+  assert.equal(
+    extractIssuedKeyFromOrderPayload({ status: 'approved', order: { code: 'DOPI-1Y-DDDD-4444' } }),
+    'DOPI-1Y-DDDD-4444'
+  );
+
+  const originalFetch = globalThis.fetch;
+  const originalConsoleLog = console.log;
+  const loggedPayloads: unknown[][] = [];
+  let requestedUrl = '';
+  let requestedInit: RequestInit | undefined;
+
+  try {
+    console.log = (...args: unknown[]) => {
+      loggedPayloads.push(args);
+    };
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      requestedUrl = String(input);
+      requestedInit = init;
+      return new Response(
+        JSON.stringify({ ok: true, status: 'approved', code: 'DOPI-3M-FAST-9999', planCode: '3T' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const result = await fetchKeyOrderStatus('DPKEY8A92C');
+    assert.match(requestedUrl, /^https:\/\/dopi-key-admin\.dopipos\.workers\.dev\/api\/orders\/status\?orderId=DPKEY8A92C&_t=\d+$/);
+    assert.equal(requestedInit?.cache, 'no-store');
+    assert.equal(result.status, 'approved');
+    assert.equal(result.licenseKey, 'DOPI-3M-FAST-9999');
+    assert.equal(result.planCode, '3T');
+    assert.equal(loggedPayloads.some((args) => args[0] === '[KEY_POLL]'), true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.log = originalConsoleLog;
   }
 });
