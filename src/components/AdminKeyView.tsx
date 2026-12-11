@@ -26,13 +26,16 @@ import {
 import { MASTER_PLANS } from '../config/firebaseConfig';
 import { dopiBackend } from '../services/backend';
 import type { AdminOverviewData } from '../services/backendTypes';
-import type { AuthSession, LicenseKeyStatus, SystemAnnouncement } from '../types/pos';
+import type { AuthSession, LicenseKey, LicenseKeyStatus, SystemAnnouncement } from '../types/pos';
 import {
+  analyzeAndGroupUnusedKeys,
+  extractKeyCode,
   fetchKeyWarehouseStock,
   firestorePlanToRelayCode,
-  groupUnusedKeysForRelay,
+  isUnusedLicenseKey,
   KEY_WAREHOUSE_PLANS,
   loadAdminSessionPin,
+  resolveKeyPlanCode,
   saveAdminSessionPin,
   syncKeysToWarehouse,
   type RelayKeyStock,
@@ -75,6 +78,9 @@ export function AdminKeyView({
   const [storeSearch, setStoreSearch] = useState('');
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [deletingKeyId, setDeletingKeyId] = useState<string | null>(null);
+  const [deletingAllRevoked, setDeletingAllRevoked] = useState(false);
+  const [confirmDeleteRevoked, setConfirmDeleteRevoked] = useState(false);
   const [verifyingGoogle, setVerifyingGoogle] = useState(false);
   const [sendingEmail, setSendingEmail] = useState(false);
   const [emailSent, setEmailSent] = useState(false);
@@ -286,8 +292,8 @@ export function AdminKeyView({
       (s) => Math.max(s.trialEndsAt, s.licenseEndsAt || 0) > now
     ).length;
     const activeKeys = data.keys.filter((k) => k.status === 'active');
-    const unusedKeys = data.keys.filter((k) => k.status === 'unused');
-    const estimatedRevenue = activeKeys.reduce((sum, k) => sum + k.priceVnd, 0);
+    const unusedKeys = data.keys.filter((k) => isUnusedLicenseKey(k));
+    const estimatedRevenue = activeKeys.reduce((sum, k) => sum + (Number(k.priceVnd) || 0), 0);
     return {
       totalStores: data.stores.length,
       activeStores,
@@ -300,6 +306,16 @@ export function AdminKeyView({
   const filteredKeys = useMemo(() => {
     return data.keys.filter((k) => statusFilter === 'all' || k.status === statusFilter);
   }, [data.keys, statusFilter]);
+
+  const revokedKeys = useMemo(() => {
+    return data.keys.filter((k) => k.status === 'revoked');
+  }, [data.keys]);
+
+  useEffect(() => {
+    if (revokedKeys.length === 0) {
+      setConfirmDeleteRevoked(false);
+    }
+  }, [revokedKeys.length]);
 
   const filteredStores = useMemo(() => {
     const q = storeSearch.trim().toLowerCase();
@@ -322,31 +338,52 @@ export function AdminKeyView({
       return;
     }
 
-    const grouped = groupUnusedKeysForRelay(data.keys);
-    const totalUnused = Object.values(grouped).reduce((sum, list) => sum + list.length, 0);
+    const analysis = analyzeAndGroupUnusedKeys(data.keys);
+    const totalMatched = analysis.matchedCount;
+
+    if (analysis.unusedCount > 0 && totalMatched === 0) {
+      console.log('[DOPI AdminKey Sync Debug] Sample unused key object:', analysis.sampleUnusedKey);
+      onNotify(
+        'error',
+        'Không gom được Key vào 1T / 3T / 6T / 1N',
+        `Tìm thấy ${analysis.unusedCount} Key chưa sử dụng trong Firestore nhưng không nhận diện được mã gói hoặc mã Key. Đã log mẫu 1 object Key ra Console để đối chiếu — đã chặn gửi mảng rỗng để tránh xóa kho.`
+      );
+      return;
+    }
+
+    if (analysis.unmatchedKeys.length > 0) {
+      console.log('[DOPI AdminKey Sync Debug] Unmatched unused key object:', analysis.unmatchedKeys[0]);
+    }
 
     setSyncBusy(true);
     try {
       const res = await syncKeysToWarehouse({
         pin: cleanPin,
         mode: 'replace',
-        keys: grouped,
+        keys: analysis.grouped,
       });
-      if (res.stock) {
-        setWarehouseStock(res.stock);
-      } else {
-        void loadWarehouseStock();
-      }
+      const nextStock: RelayKeyStock = res.stock ?? {
+        '1T': analysis.grouped['1T'].length,
+        '3T': analysis.grouped['3T'].length,
+        '6T': analysis.grouped['6T'].length,
+        '1N': analysis.grouped['1N'].length,
+      };
+      setWarehouseStock(nextStock);
+
+      const skippedSuffix =
+        analysis.unmatchedKeys.length > 0
+          ? ` (bỏ qua ${analysis.unmatchedKeys.length} Key chưa rõ gói — xem Console)`
+          : '';
       onNotify(
         'success',
-        `Đã đồng bộ ${totalUnused} Key chưa sử dụng lên kho bán tự động`,
-        `1T: ${grouped['1T'].length} · 3T: ${grouped['3T'].length} · 6T: ${grouped['6T'].length} · 1N: ${grouped['1N'].length}`
+        `Đã đồng bộ ${totalMatched} Key chưa sử dụng lên kho bán tự động`,
+        `1T: ${nextStock['1T']} · 3T: ${nextStock['3T']} · 6T: ${nextStock['6T']} · 1N: ${nextStock['1N']}${skippedSuffix}`
       );
     } catch (err) {
       onNotify(
         'error',
         'Đồng bộ kho Key thất bại',
-        err instanceof Error ? err.message : 'Vui lòng kiểm tra lại Mã PIN Kho Key.'
+        err instanceof Error ? err.message : 'Vui lòng kiểm tra lại Mã PIN Kho Key hoặc URL Worker.'
       );
     } finally {
       setSyncBusy(false);
@@ -365,7 +402,8 @@ export function AdminKeyView({
       });
       setNote('');
 
-      const relayCode = firestorePlanToRelayCode(planId);
+      const relayCode = (created[0] && resolveKeyPlanCode(created[0])) || firestorePlanToRelayCode(planId);
+      const batchCodes = created.map((k) => extractKeyCode(k)).filter(Boolean);
       const cleanPin = adminPin.trim();
 
       if (autoSyncBatch && cleanPin) {
@@ -373,25 +411,31 @@ export function AdminKeyView({
           const syncRes = await syncKeysToWarehouse({
             pin: cleanPin,
             mode: 'merge',
-            keys: { [relayCode]: created.map((k) => k.code) },
+            keys: { [relayCode]: batchCodes },
           });
           if (syncRes.stock) {
             setWarehouseStock(syncRes.stock);
           } else {
-            void loadWarehouseStock();
+            setWarehouseStock((prev) => ({
+              '1T': prev?.['1T'] ?? 0,
+              '3T': prev?.['3T'] ?? 0,
+              '6T': prev?.['6T'] ?? 0,
+              '1N': prev?.['1N'] ?? 0,
+              [relayCode]: (prev?.[relayCode] ?? 0) + batchCodes.length,
+            }));
           }
           onNotify(
             'success',
-            `Đã tạo & nạp ${created.length} Key gói ${relayCode} vào kho bán tự động`,
-            created.length === 1 ? `Mã Key: ${created[0].code}` : undefined
+            `Đã tạo & nạp ${batchCodes.length} Key gói ${relayCode} vào kho bán tự động`,
+            batchCodes.length === 1 ? `Mã Key: ${batchCodes[0]}` : undefined
           );
         } catch (syncErr) {
           onNotify(
-            'warning',
-            `Đã tạo ${created.length} Key trong Firestore nhưng chưa nạp được kho KV`,
+            'error',
+            `Đã tạo ${created.length} Key trong Firestore nhưng nạp kho KV thất bại`,
             syncErr instanceof Error
-              ? `${syncErr.message} — Kiểm tra lại Mã PIN rồi bấm Đồng bộ lại.`
-              : 'Kiểm tra lại Mã PIN rồi bấm Đồng bộ lại.'
+              ? `${syncErr.message} — Kiểm tra lại Mã PIN Kho Key rồi bấm Đồng bộ lại.`
+              : 'Kiểm tra lại Mã PIN Kho Key hoặc kết nối Worker.'
           );
         }
       } else {
@@ -427,8 +471,49 @@ export function AdminKeyView({
   }
 
   async function handleRevoke(code: string) {
-    await dopiBackend.revokeLicenseKey(code);
-    onNotify('warning', `Đã thu hồi Key ${code}`, 'Key đã bị vô hiệu hóa ngay lập tức.');
+    try {
+      await dopiBackend.revokeLicenseKey(code);
+      onNotify('warning', `Đã thu hồi Key ${code}`, 'Key đã bị vô hiệu hóa ngay lập tức.');
+    } catch (err) {
+      onNotify('error', 'Không thể thu hồi Key', err instanceof Error ? err.message : undefined);
+    }
+  }
+
+  async function handleDeleteSingleRevoked(keyItem: LicenseKey) {
+    const targetId = keyItem.id || keyItem.code;
+    if (!targetId || deletingKeyId || deletingAllRevoked) return;
+    setDeletingKeyId(keyItem.code);
+    try {
+      await dopiBackend.deleteLicenseKey(targetId);
+      onNotify('warning', `Đã xóa Key ${keyItem.code}`, 'Key đã thu hồi đã được xóa khỏi danh sách.');
+    } catch (err) {
+      onNotify('error', 'Không thể xóa Key', err instanceof Error ? err.message : undefined);
+    } finally {
+      setDeletingKeyId(null);
+    }
+  }
+
+  async function handleDeleteAllRevoked() {
+    if (deletingAllRevoked || revokedKeys.length === 0) return;
+    setDeletingAllRevoked(true);
+    try {
+      const ids = revokedKeys.map((k) => k.id || k.code).filter(Boolean);
+      const deletedCount = await dopiBackend.deleteRevokedLicenseKeys(ids);
+      setConfirmDeleteRevoked(false);
+      onNotify(
+        'success',
+        `Đã xóa ${deletedCount || revokedKeys.length} License Key đã thu hồi`,
+        'Danh sách Key đã thu hồi đã được dọn sạch khỏi hệ thống.'
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        'Không thể xóa các Key đã thu hồi',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setDeletingAllRevoked(false);
+    }
   }
 
   return (
@@ -973,28 +1058,78 @@ export function AdminKeyView({
 
       {/* License Keys Table + Mobile Cards */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div className="px-4 sm:px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-sm font-bold text-[#0F172A]">Danh sách License Key đã phát hành</h3>
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs font-semibold overflow-x-auto no-scrollbar">
-            {[
-              { id: 'all', label: 'Tất cả' },
-              { id: 'unused', label: 'Chưa dùng' },
-              { id: 'active', label: 'Đã kích hoạt' },
-              { id: 'revoked', label: 'Đã thu hồi' },
-            ].map((f) => (
+          <div className="flex flex-wrap items-center gap-2 max-w-full">
+            {revokedKeys.length > 0 && !confirmDeleteRevoked && (
               <button
-                key={f.id}
                 type="button"
-                onClick={() => setStatusFilter(f.id as typeof statusFilter)}
-                className={`px-3 py-1 rounded-md whitespace-nowrap transition-colors ${
-                  statusFilter === f.id ? 'bg-white text-[#0F172A] shadow-xs' : 'text-[#64748B]'
-                }`}
+                disabled={deletingAllRevoked || needsVerification}
+                onClick={() => setConfirmDeleteRevoked(true)}
+                className="min-h-[34px] px-3 py-1.5 rounded-lg border border-rose-200 bg-[#FFF1F2] hover:bg-rose-100 disabled:opacity-50 text-[#E11D48] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
               >
-                {f.label}
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="tabular-nums">Xóa key đã thu hồi ({revokedKeys.length})</span>
               </button>
-            ))}
+            )}
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs font-semibold overflow-x-auto no-scrollbar max-w-full">
+              {[
+                { id: 'all', label: 'Tất cả' },
+                { id: 'unused', label: 'Chưa dùng' },
+                { id: 'active', label: 'Đã kích hoạt' },
+                {
+                  id: 'revoked',
+                  label: revokedKeys.length > 0 ? `Đã thu hồi (${revokedKeys.length})` : 'Đã thu hồi',
+                },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setStatusFilter(f.id as typeof statusFilter)}
+                  className={`px-3 py-1 rounded-md whitespace-nowrap transition-colors ${
+                    statusFilter === f.id ? 'bg-white text-[#0F172A] shadow-xs' : 'text-[#64748B]'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
+
+        {confirmDeleteRevoked && revokedKeys.length > 0 && (
+          <div className="px-4 sm:px-5 py-3 bg-[#FFF1F2] border-b border-rose-200 flex flex-wrap items-center justify-between gap-2.5">
+            <p className="text-xs font-medium text-rose-900 flex-1 min-w-[200px]">
+              Xác nhận xóa vĩnh viễn{' '}
+              <strong className="font-mono tabular-nums">{revokedKeys.length}</strong> License Key đã thu hồi khỏi hệ thống? Thao tác này không thể hoàn tác.
+            </p>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={deletingAllRevoked}
+                onClick={() => setConfirmDeleteRevoked(false)}
+                className="min-h-[36px] px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={deletingAllRevoked || needsVerification}
+                onClick={() => void handleDeleteAllRevoked()}
+                className="min-h-[36px] px-3.5 rounded-lg bg-[#E11D48] hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                {deletingAllRevoked ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span className="tabular-nums">
+                  {deletingAllRevoked ? 'Đang xóa...' : `Xác nhận xóa (${revokedKeys.length})`}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {filteredKeys.length === 0 ? (
           <p className="p-10 text-center text-xs text-[#64748B]">Chưa có License Key nào trong danh sách này.</p>
@@ -1016,13 +1151,14 @@ export function AdminKeyView({
                 <tbody className="divide-y divide-slate-100">
                   {filteredKeys.map((k) => {
                     const meta = STATUS_META[k.status];
+                    const isDeletingThis = deletingKeyId === k.code;
                     return (
-                      <tr key={k.code} className="hover:bg-slate-50/70">
+                      <tr key={k.id || k.code} className="hover:bg-slate-50/70">
                         <td className="py-3 px-4 font-mono font-bold text-[#0F172A] whitespace-nowrap">
                           {k.code}
                         </td>
                         <td className="py-3 px-4 font-mono tabular-nums whitespace-nowrap">
-                          <span className="font-semibold text-[#0F172A]">{k.planId}</span> · {formatVnd(k.priceVnd)}
+                          <span className="font-semibold text-[#0F172A]">{k.planId}</span> · {formatVnd(Number(k.priceVnd) || 0)}
                         </td>
                         <td className="py-3 px-4 whitespace-nowrap">
                           <span className={`inline-flex px-2 py-0.5 rounded-md text-[11px] font-semibold ${meta.cls}`}>
@@ -1060,7 +1196,7 @@ export function AdminKeyView({
                                 </>
                               )}
                             </button>
-                            {k.status !== 'revoked' && (
+                            {k.status !== 'revoked' ? (
                               <button
                                 type="button"
                                 onClick={() => handleRevoke(k.code)}
@@ -1069,6 +1205,21 @@ export function AdminKeyView({
                               >
                                 <Ban className="w-3.5 h-3.5" />
                                 <span>Thu hồi</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isDeletingThis || deletingAllRevoked || needsVerification}
+                                onClick={() => void handleDeleteSingleRevoked(k)}
+                                aria-label={`Xóa Key đã thu hồi ${k.code}`}
+                                className="px-2.5 py-1.5 rounded-lg border border-rose-200 hover:bg-[#FFF1F2] disabled:opacity-50 text-[#E11D48] font-semibold inline-flex items-center gap-1"
+                              >
+                                {isDeletingThis ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                )}
+                                <span>{isDeletingThis ? 'Đang xóa...' : 'Xóa'}</span>
                               </button>
                             )}
                           </div>
@@ -1083,16 +1234,17 @@ export function AdminKeyView({
             <div className="md:hidden divide-y divide-slate-100">
               {filteredKeys.map((k) => {
                 const meta = STATUS_META[k.status];
+                const isDeletingThis = deletingKeyId === k.code;
                 return (
-                  <div key={k.code} className="p-3.5 space-y-2 text-xs">
+                  <div key={k.id || k.code} className="p-3.5 space-y-2 text-xs">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono font-bold text-[#0F172A]">{k.code}</span>
-                      <span className={`px-2 py-0.5 rounded text-[10px] font-semibold ${meta.cls}`}>
+                      <span className="font-mono font-bold text-[#0F172A] min-w-0 truncate">{k.code}</span>
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-semibold shrink-0 ${meta.cls}`}>
                         {meta.text}
                       </span>
                     </div>
-                    <p className="text-[11px] font-mono tabular-nums text-[#64748B]">
-                      Gói {k.planId} · {formatVnd(k.priceVnd)} {k.activatedByEmail ? `· ${k.activatedByEmail}` : ''}
+                    <p className="text-[11px] font-mono tabular-nums text-[#64748B] truncate">
+                      Gói {k.planId} · {formatVnd(Number(k.priceVnd) || 0)} {k.activatedByEmail ? `· ${k.activatedByEmail}` : ''}
                     </p>
                     <div className="flex items-center gap-2 pt-1">
                       <button
@@ -1103,13 +1255,28 @@ export function AdminKeyView({
                         {copiedCode === k.code ? <Check className="w-3.5 h-3.5 text-[#059669]" /> : <Copy className="w-3.5 h-3.5" />}
                         <span>{copiedCode === k.code ? 'Đã chép' : 'Copy Key'}</span>
                       </button>
-                      {k.status !== 'revoked' && (
+                      {k.status !== 'revoked' ? (
                         <button
                           type="button"
                           onClick={() => handleRevoke(k.code)}
-                          className="h-8 px-3 rounded-lg border border-rose-200 bg-[#FFF1F2] text-[#E11D48] font-semibold"
+                          className="h-8 px-3 rounded-lg border border-rose-200 bg-[#FFF1F2] text-[#E11D48] font-semibold shrink-0"
                         >
                           Thu hồi
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isDeletingThis || deletingAllRevoked || needsVerification}
+                          onClick={() => void handleDeleteSingleRevoked(k)}
+                          aria-label={`Xóa Key đã thu hồi ${k.code}`}
+                          className="h-8 px-3 rounded-lg border border-rose-200 bg-[#FFF1F2] hover:bg-rose-100 disabled:opacity-50 text-[#E11D48] font-semibold inline-flex items-center gap-1 shrink-0"
+                        >
+                          {isDeletingThis ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          <span>{isDeletingThis ? 'Đang xóa...' : 'Xóa'}</span>
                         </button>
                       )}
                     </div>

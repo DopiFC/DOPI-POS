@@ -307,6 +307,8 @@ export interface DopiBackend {
   subscribeAdminData(onData: (data: AdminOverviewData) => void, onError?: (err: Error) => void): () => void;
   generateLicenseKeys(params: { planId: '1M' | '3M' | '6M' | '1Y'; quantity: number; note: string }): Promise<LicenseKey[]>;
   revokeLicenseKey(keyCode: string): Promise<void>;
+  deleteLicenseKey(keyDocIdOrCode: string): Promise<void>;
+  deleteRevokedLicenseKeys(keyDocIds?: string[]): Promise<number>;
 
   // Global System Announcements (Super Admin broadcast -> all users Notification Center)
   subscribeAnnouncements(

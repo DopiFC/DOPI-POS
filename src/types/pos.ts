@@ -480,6 +480,7 @@ export interface AuditLog {
 export type LicenseKeyStatus = 'unused' | 'active' | 'revoked';
 
 export interface LicenseKey {
+  id?: string;
   code: string;
   planId: '1M' | '3M' | '6M' | '1Y';
   durationDays: number;

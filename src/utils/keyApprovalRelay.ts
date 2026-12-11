@@ -140,35 +140,202 @@ export function buildAdminVietQrImageUrl(amount: number, orderId: string): strin
   return `https://img.vietqr.io/image/${encodedBank}-${cleanAccount}-compact2.png?amount=${safeAmount}&addInfo=${encodeURIComponent(orderId)}&accountName=${encodeURIComponent(ADMIN_BANK_CONFIG.accountName)}`;
 }
 
-export function groupUnusedKeysForRelay(keys: Pick<LicenseKey, 'code' | 'planId' | 'status'>[]): Record<RelayPlanCode, string[]> {
+export type RawLicenseKeyDoc = Record<string, unknown> | Partial<LicenseKey>;
+
+function getFirstString(rec: Record<string, unknown>, fields: string[]): string {
+  for (const field of fields) {
+    const val = rec[field];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return '';
+}
+
+export function extractKeyCode(keyObj: unknown): string {
+  if (!keyObj || typeof keyObj !== 'object') return '';
+  const rec = keyObj as Record<string, unknown>;
+  return getFirstString(rec, ['code', 'key', 'licenseKey', 'id']);
+}
+
+export function isUnusedLicenseKey(keyObj: unknown): boolean {
+  if (!keyObj || typeof keyObj !== 'object') return false;
+  const rec = keyObj as Record<string, unknown>;
+  if (!extractKeyCode(rec)) return false;
+
+  if (rec.used === true || rec.used === 'true' || rec.used === 1) return false;
+  if (rec.usedBy || rec.activatedBy || rec.activatedByEmail || rec.activatedByUid || rec.activatedAt || rec.activatedStoreId) {
+    return false;
+  }
+
+  const rawStatus = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : '';
+  if (rawStatus) {
+    if (['used', 'active', 'activated', 'revoked', 'disabled', 'expired', 'sold'].includes(rawStatus)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function matchPlanText(rawText: string): RelayPlanCode | null {
+  const normalized = rawText.trim().toUpperCase();
+  if (!normalized) return null;
+
+  if (['1T', '1M', '1'].includes(normalized)) return '1T';
+  if (['3T', '3M', '3'].includes(normalized)) return '3T';
+  if (['6T', '6M', '6'].includes(normalized)) return '6T';
+  if (['1N', '1Y', '12T', '12M', '12'].includes(normalized)) return '1N';
+
+  const compact = normalized.replace(/\s+/g, ' ');
+  if (
+    /(?:^|[^0-9])(1\s*(?:NĂM|NAM|YEAR|YR|N|Y)|12\s*(?:THÁNG|THANG|MONTHS?|T|M))(?:$|[^A-Z0-9])/i.test(compact)
+  ) {
+    return '1N';
+  }
+  if (/(?:^|[^0-9])6\s*(?:THÁNG|THANG|MONTHS?|T|M)(?:$|[^A-Z0-9])/i.test(compact)) {
+    return '6T';
+  }
+  if (/(?:^|[^0-9])3\s*(?:THÁNG|THANG|MONTHS?|T|M)(?:$|[^A-Z0-9])/i.test(compact)) {
+    return '3T';
+  }
+  if (/(?:^|[^0-9])1\s*(?:THÁNG|THANG|MONTHS?|T|M)(?:$|[^A-Z0-9])/i.test(compact)) {
+    return '1T';
+  }
+
+  return null;
+}
+
+function parseNumericField(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string') {
+    const digits = value.replace(/[^\d.-]/g, '');
+    if (!digits) return null;
+    const parsed = Number(digits);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function resolveKeyPlanCode(keyObj: unknown): RelayPlanCode | null {
+  if (!keyObj || typeof keyObj !== 'object') return null;
+  const rec = keyObj as Record<string, unknown>;
+
+  for (const field of ['planCode', 'planId', 'plan', 'package', 'planName', 'name', 'title']) {
+    const rawVal = rec[field];
+    if (typeof rawVal === 'string') {
+      const matched = matchPlanText(rawVal);
+      if (matched) return matched;
+    } else if (typeof rawVal === 'number' && (field === 'planCode' || field === 'planId' || field === 'plan' || field === 'package')) {
+      const matched = matchPlanText(String(rawVal));
+      if (matched) return matched;
+    }
+  }
+
+  const months = parseNumericField(rec.months ?? rec.durationMonths ?? rec.month);
+  if (months === 1) return '1T';
+  if (months === 3) return '3T';
+  if (months === 6) return '6T';
+  if (months === 12) return '1N';
+
+  const days = parseNumericField(rec.durationDays ?? rec.days ?? rec.duration);
+  if (days !== null && days > 0) {
+    if (days >= 28 && days <= 35) return '1T';
+    if (days >= 85 && days <= 95) return '3T';
+    if (days >= 175 && days <= 186) return '6T';
+    if (days >= 360 && days <= 370) return '1N';
+  }
+
+  const price = parseNumericField(rec.price ?? rec.priceVnd ?? rec.amount);
+  if (price !== null && price > 0) {
+    if (price === 59000 || price === 79000) return '1T';
+    if (price === 299000 || price === 199000) return '3T';
+    if (price === 419000 || price === 349000) return '6T';
+    if (price === 599000) return '1N';
+  }
+
+  const keyCode = extractKeyCode(rec).toUpperCase();
+  if (keyCode) {
+    const segMatch = keyCode.match(/(?:^|[-_])(1T|1M|3T|3M|6T|6M|1N|1Y|12T|12M)(?:[-_]|$)/);
+    if (segMatch) {
+      return matchPlanText(segMatch[1]);
+    }
+  }
+
+  return null;
+}
+
+export interface GroupedUnusedKeysAnalysis {
+  grouped: Record<RelayPlanCode, string[]>;
+  unusedCount: number;
+  matchedCount: number;
+  unmatchedKeys: RawLicenseKeyDoc[];
+  sampleUnusedKey: RawLicenseKeyDoc | null;
+}
+
+export function analyzeAndGroupUnusedKeys(keys: RawLicenseKeyDoc[]): GroupedUnusedKeysAnalysis {
   const grouped: Record<RelayPlanCode, string[]> = {
     '1T': [],
     '3T': [],
     '6T': [],
     '1N': [],
   };
+  const seenCodes = new Set<string>();
+  const unmatchedKeys: RawLicenseKeyDoc[] = [];
+  let unusedCount = 0;
+  let matchedCount = 0;
+  let sampleUnusedKey: RawLicenseKeyDoc | null = null;
+
   for (const k of keys) {
-    if (k.status !== 'unused') continue;
-    const code = firestorePlanToRelayCode(k.planId);
-    if (code && k.code) {
-      grouped[code].push(k.code);
+    if (!isUnusedLicenseKey(k)) continue;
+    unusedCount += 1;
+    if (!sampleUnusedKey) sampleUnusedKey = k;
+
+    const code = extractKeyCode(k);
+    const planCode = resolveKeyPlanCode(k);
+    if (code && planCode) {
+      if (!seenCodes.has(code)) {
+        seenCodes.add(code);
+        grouped[planCode].push(code);
+        matchedCount += 1;
+      }
+    } else {
+      unmatchedKeys.push(k);
     }
   }
-  return grouped;
+
+  return {
+    grouped,
+    unusedCount,
+    matchedCount,
+    unmatchedKeys,
+    sampleUnusedKey,
+  };
+}
+
+export function groupUnusedKeysForRelay(keys: RawLicenseKeyDoc[]): Record<RelayPlanCode, string[]> {
+  return analyzeAndGroupUnusedKeys(keys).grouped;
 }
 
 export function normalizeStockPayload(raw: unknown): RelayKeyStock {
   const rec = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-  const stockSrc = (rec.stock && typeof rec.stock === 'object' ? rec.stock : rec) as Record<string, unknown>;
+  const stockSrc = (
+    rec.stock && typeof rec.stock === 'object'
+      ? rec.stock
+      : rec.counts && typeof rec.counts === 'object'
+        ? rec.counts
+        : rec
+  ) as Record<string, unknown>;
   const toCount = (v: unknown) => {
+    if (Array.isArray(v)) return v.length;
     const n = Number(v);
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
   };
   return {
-    '1T': toCount(stockSrc['1T']),
-    '3T': toCount(stockSrc['3T']),
-    '6T': toCount(stockSrc['6T']),
-    '1N': toCount(stockSrc['1N']),
+    '1T': toCount(stockSrc['1T'] ?? stockSrc['1M']),
+    '3T': toCount(stockSrc['3T'] ?? stockSrc['3M']),
+    '6T': toCount(stockSrc['6T'] ?? stockSrc['6M']),
+    '1N': toCount(stockSrc['1N'] ?? stockSrc['1Y'] ?? stockSrc['12T'] ?? stockSrc['12M']),
   };
 }
 
@@ -271,24 +438,49 @@ export async function syncKeysToWarehouse(params: {
   if (!cleanPin) {
     throw new Error('Vui lòng nhập Mã PIN Kho Key trước khi đồng bộ.');
   }
-  const res = await fetch(buildKeyRelayUrl('/api/admin/sync-keys'), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Admin-Pin': cleanPin,
-    },
-    body: JSON.stringify({
-      mode: params.mode,
-      keys: params.keys,
-    }),
-  });
+  const endpointUrl = buildKeyRelayUrl('/api/admin/sync-keys');
+  let res: Response;
+  try {
+    res = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Admin-Pin': cleanPin,
+      },
+      body: JSON.stringify({
+        mode: params.mode,
+        keys: params.keys,
+      }),
+    });
+  } catch (netErr) {
+    const netMsg = netErr instanceof Error ? netErr.message : String(netErr || 'Network Error');
+    throw new Error(`Lỗi kết nối Worker (${endpointUrl}): ${netMsg}`);
+  }
+
   const data = await readJsonSafe(res);
   if (!res.ok || data.ok === false) {
-    const err = typeof data.error === 'string' ? data.error : typeof data.message === 'string' ? data.message : '';
-    throw new Error(err || `Đồng bộ kho Key thất bại (HTTP ${res.status}).`);
+    const serverMsg =
+      (typeof data.error === 'string' && data.error.trim()) ||
+      (typeof data.message === 'string' && data.message.trim()) ||
+      (typeof data.detail === 'string' && data.detail.trim()) ||
+      '';
+    throw new Error(
+      serverMsg
+        ? `HTTP ${res.status}: ${serverMsg}`
+        : `Đồng bộ kho Key thất bại (HTTP ${res.status}).`
+    );
   }
+
   const totalInput = Object.values(params.keys).reduce((sum, list) => sum + (list?.length || 0), 0);
-  const stock = data.stock ? normalizeStockPayload(data.stock) : undefined;
+  const rawStock =
+    data.stock && typeof data.stock === 'object'
+      ? data.stock
+      : data.counts && typeof data.counts === 'object'
+        ? data.counts
+        : data['1T'] !== undefined || data['3T'] !== undefined || data['6T'] !== undefined || data['1N'] !== undefined
+          ? data
+          : undefined;
+  const stock = rawStock ? normalizeStockPayload(rawStock) : undefined;
   return {
     stock,
     syncedCount: typeof data.synced === 'number' ? data.synced : totalInput,

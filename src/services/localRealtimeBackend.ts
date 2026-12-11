@@ -2036,6 +2036,45 @@ class LocalRealtimeBackend implements DopiBackend {
     this.writeDb(db);
   }
 
+  async deleteLicenseKey(keyDocIdOrCode: string): Promise<void> {
+    const cleanTarget = keyDocIdOrCode.trim();
+    if (!cleanTarget) return;
+    const db = readDb();
+    let matchedMapKey: string | null = null;
+    if (db.licenseKeys[cleanTarget]) {
+      matchedMapKey = cleanTarget;
+    } else {
+      for (const [k, item] of Object.entries(db.licenseKeys)) {
+        if (item.code === cleanTarget || item.id === cleanTarget) {
+          matchedMapKey = k;
+          break;
+        }
+      }
+    }
+    if (!matchedMapKey) return;
+    const entry = db.licenseKeys[matchedMapKey];
+    if (entry.status !== 'revoked') {
+      throw new Error('Chỉ có thể xóa License Key đang ở trạng thái Đã thu hồi.');
+    }
+    delete db.licenseKeys[matchedMapKey];
+    this.writeDb(db);
+  }
+
+  async deleteRevokedLicenseKeys(_keyDocIds?: string[]): Promise<number> {
+    const db = readDb();
+    let count = 0;
+    for (const [k, item] of Object.entries(db.licenseKeys)) {
+      if (item.status === 'revoked') {
+        delete db.licenseKeys[k];
+        count += 1;
+      }
+    }
+    if (count > 0) {
+      this.writeDb(db);
+    }
+    return count;
+  }
+
   subscribeAnnouncements(
     onData: (items: SystemAnnouncement[]) => void,
     options?: { includeDrafts?: boolean }

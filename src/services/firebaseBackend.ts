@@ -2860,7 +2860,19 @@ class FirebaseBackend implements DopiBackend {
     const u1 = onSnapshot(
       query(collection(db, 'license_keys'), limit(500)),
       (s) => {
-        keys = s.docs.map((d) => d.data() as LicenseKey);
+        keys = s.docs.map((d) => {
+          const raw = d.data() as Record<string, unknown>;
+          const resolvedCode =
+            (typeof raw.code === 'string' && raw.code.trim()) ||
+            (typeof raw.key === 'string' && raw.key.trim()) ||
+            (typeof raw.licenseKey === 'string' && raw.licenseKey.trim()) ||
+            d.id;
+          return {
+            ...raw,
+            id: d.id,
+            code: resolvedCode,
+          } as unknown as LicenseKey;
+        });
         emit();
       },
       handleAdminErr('license_keys')
@@ -2945,6 +2957,72 @@ class FirebaseBackend implements DopiBackend {
         licenseEndsAt: revokedAt,
       }).catch(() => {});
     }
+  }
+
+  async deleteLicenseKey(keyDocIdOrCode: string): Promise<void> {
+    const { auth, db } = this.ensureInit();
+    if (!auth.currentUser?.emailVerified) {
+      throw new Error('Vui lòng xác thực Email quản trị trước khi xóa Key.');
+    }
+    const cleanTarget = keyDocIdOrCode.trim();
+    if (!cleanTarget) return;
+
+    let targetSnap = await getDoc(doc(db, 'license_keys', cleanTarget));
+    if (!targetSnap.exists()) {
+      const qSnap = await getDocs(
+        query(collection(db, 'license_keys'), where('code', '==', cleanTarget), limit(1))
+      );
+      if (!qSnap.empty) {
+        targetSnap = qSnap.docs[0];
+      }
+    }
+    if (!targetSnap.exists()) return;
+    const keyData = targetSnap.data() as Record<string, unknown>;
+    if (keyData.status !== 'revoked') {
+      throw new Error('Chỉ có thể xóa License Key đang ở trạng thái Đã thu hồi.');
+    }
+    await deleteDoc(targetSnap.ref);
+  }
+
+  async deleteRevokedLicenseKeys(keyDocIds?: string[]): Promise<number> {
+    const { auth, db } = this.ensureInit();
+    if (!auth.currentUser?.emailVerified) {
+      throw new Error('Vui lòng xác thực Email quản trị trước khi xóa Key.');
+    }
+
+    const refsByPath = new Map<string, ReturnType<typeof doc>>();
+    const revokedSnap = await getDocs(
+      query(collection(db, 'license_keys'), where('status', '==', 'revoked'), limit(500))
+    );
+    for (const d of revokedSnap.docs) {
+      refsByPath.set(d.ref.path, d.ref);
+    }
+
+    if (Array.isArray(keyDocIds)) {
+      for (const rawId of keyDocIds) {
+        const cleanId = rawId.trim();
+        if (!cleanId) continue;
+        const candidateRef = doc(db, 'license_keys', cleanId);
+        if (refsByPath.has(candidateRef.path)) continue;
+        const snap = await getDoc(candidateRef);
+        if (snap.exists() && (snap.data() as Record<string, unknown>).status === 'revoked') {
+          refsByPath.set(snap.ref.path, snap.ref);
+        }
+      }
+    }
+
+    const refs = Array.from(refsByPath.values());
+    if (refs.length === 0) return 0;
+
+    const BATCH_LIMIT = 400;
+    for (let i = 0; i < refs.length; i += BATCH_LIMIT) {
+      const batch = writeBatch(db);
+      for (const ref of refs.slice(i, i + BATCH_LIMIT)) {
+        batch.delete(ref);
+      }
+      await batch.commit();
+    }
+    return refs.length;
   }
 
   subscribeAnnouncements(
