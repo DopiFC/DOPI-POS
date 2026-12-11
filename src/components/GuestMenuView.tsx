@@ -52,6 +52,10 @@ import {
   setPublicOrderCooldown,
   type RecentCustomerOrderRecord,
 } from '../utils/publicMenuCache';
+import {
+  buildTelegramOrderNotificationPayload,
+  notifyTelegramNewOrder,
+} from '../utils/telegramNotify';
 
 interface GuestMenuViewProps {
   storeIdentifier: string;
@@ -446,6 +450,32 @@ export function GuestMenuView({ storeIdentifier, mode, tableId }: GuestMenuViewP
       }
       saveRecentCustomerOrder(created);
       saveActiveTrackedOrder(created, storeIdentifier);
+
+      try {
+        notifyTelegramNewOrder(
+          buildTelegramOrderNotificationPayload({
+            storeId: snapshot.storeId,
+            storeName: snapshot.storeName,
+            orderId: created.id,
+            mode: fulfillment === 'table' ? 'table' : 'delivery',
+            tableName:
+              fulfillment === 'table'
+                ? currentTable?.name || created.tableName || tableId || ''
+                : '',
+            customerName: customerName.trim() || 'Khách lẻ',
+            customerPhone: customerPhone.trim() || '',
+            fulfillment,
+            address: customerAddress.trim(),
+            paymentMethod: fulfillment === 'table' ? 'cod' : paymentMethod,
+            items: created.items,
+            note: orderNote.trim(),
+            total: created.totalAmount,
+            appUrl: `${window.location.origin}${window.location.pathname}`,
+          })
+        );
+      } catch {
+        // Ignore notification errors so customer order submission never blocks
+      }
 
       const rem = setPublicOrderCooldown(cooldownScope, REMOTE_ORDER_COOLDOWN_SECONDS);
       setCooldownLeft(rem);

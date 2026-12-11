@@ -15,6 +15,7 @@ import {
   LogOut,
   MessageCircle,
   Package,
+  Send,
   Settings,
   Truck,
   Users,
@@ -38,6 +39,11 @@ import {
 import { parsePublicHashRoute } from './utils/posFeatureMath';
 import { computeStoreLicenseState, formatCompactLicenseRemaining, formatCountdown, generateId } from './utils/posMath';
 import { playChime } from './utils/sound';
+import {
+  dismissTelegramBanner,
+  fetchTelegramStatus,
+  isTelegramBannerDismissed,
+} from './utils/telegramNotify';
 
 const AuthScreen = lazy(() => import('./components/AuthScreen').then((m) => ({ default: m.AuthScreen })));
 const AdminKeyView = lazy(() => import('./components/AdminKeyView').then((m) => ({ default: m.AdminKeyView })));
@@ -400,6 +406,9 @@ function AppInner() {
   const [announcements, setAnnouncements] = useState<SystemAnnouncement[]>([]);
   const [readUpdateIds, setReadUpdateIds] = useState<Set<string>>(() => readStoredUpdateIds());
   const [adminInitialSection, setAdminInitialSection] = useState<'keys' | 'announcements'>('keys');
+  const [telegramConnected, setTelegramConnected] = useState<boolean | null>(null);
+  const [telegramBannerDismissed, setTelegramBannerDismissed] = useState(false);
+  const [focusSettingsSection, setFocusSettingsSection] = useState<'telegram' | null>(null);
 
   const seenItemIdsRef = useRef<Set<string>>(new Set());
   const seenQrOrderIdsRef = useRef<Set<string>>(new Set());
@@ -651,6 +660,40 @@ function AppInner() {
 
   const isOwner = session?.role === 'owner' || session?.role === 'super_admin';
   const licenseLocked = Boolean(licenseState && !licenseState.isActive && !session?.isSuperAdmin);
+
+  useEffect(() => {
+    const storeId = snapshot?.store.id;
+    if (!storeId || !isOwner || !allowedTabs.includes('settings')) {
+      setTelegramConnected(null);
+      setTelegramBannerDismissed(false);
+      return;
+    }
+    const dismissed = isTelegramBannerDismissed(storeId);
+    setTelegramBannerDismissed(dismissed);
+    if (dismissed) {
+      setTelegramConnected(null);
+      return;
+    }
+    let active = true;
+    fetchTelegramStatus(storeId)
+      .then((res) => {
+        if (active) setTelegramConnected(res.connected);
+      })
+      .catch(() => {
+        if (active) setTelegramConnected(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [snapshot?.store.id, isOwner, allowedTabs]);
+
+  const handleFocusTelegramHandled = useCallback(() => {
+    setFocusSettingsSection(null);
+  }, []);
+
+  const handleTelegramStatusChange = useCallback((connected: boolean) => {
+    setTelegramConnected(connected);
+  }, []);
 
   const unpaidDebtCount = useMemo(() => {
     if (!snapshot) return 0;
@@ -1110,6 +1153,49 @@ function AppInner() {
           )}
         </header>
 
+        {/* Smart Owner Reminder Banner when Telegram Notifications are not connected */}
+        {isOwner &&
+          allowedTabs.includes('settings') &&
+          activeTab !== 'settings' &&
+          telegramConnected === false &&
+          !telegramBannerDismissed && (
+            <div className="px-4 sm:px-6 lg:px-7 pt-3 max-w-[1440px] w-full mx-auto min-w-0">
+              <div className="rounded-xl border border-blue-200/80 bg-[#EFF6FF] px-3.5 py-2.5 flex items-center justify-between gap-2.5 shadow-[0_1px_2px_rgba(37,99,235,0.06)]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFocusSettingsSection('telegram');
+                    navigateTab('settings');
+                  }}
+                  className="flex-1 min-w-0 flex items-center gap-2.5 text-left group cursor-pointer"
+                >
+                  <span className="w-7 h-7 rounded-lg bg-[#2563EB] text-white flex items-center justify-center shrink-0">
+                    <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-[#0F172A] group-hover:text-[#2563EB] transition-colors leading-snug">
+                      Bật thông báo Telegram để không bỏ lỡ đơn giao hàng khi tắt màn hình
+                    </p>
+                    <p className="text-[11px] font-bold text-[#2563EB] mt-0.5">
+                      Kết nối 1 chạm trong Cài đặt →
+                    </p>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  aria-label="Đóng nhắc nhở kết nối Telegram"
+                  onClick={() => {
+                    dismissTelegramBanner(snapshot.store.id);
+                    setTelegramBannerDismissed(true);
+                  }}
+                  className="w-8 h-8 rounded-lg text-slate-500 hover:text-[#0F172A] hover:bg-blue-100/70 flex items-center justify-center shrink-0 transition-colors"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+
         {/* VIEWPORT CONTENT (Uniform 16px px-4 mobile padding) */}
         <main className="flex-1 px-4 py-4 sm:p-6 lg:p-7 pb-24 lg:pb-8 max-w-[1440px] w-full mx-auto min-w-0">
           {activeTab === 'pos' && (
@@ -1165,7 +1251,13 @@ function AppInner() {
           )}
 
           {activeTab === 'settings' && allowedTabs.includes('settings') && (
-            <SettingsView snapshot={snapshot} onNotify={pushToast} />
+            <SettingsView
+              snapshot={snapshot}
+              onNotify={pushToast}
+              focusSection={focusSettingsSection}
+              onFocusSectionHandled={handleFocusTelegramHandled}
+              onTelegramStatusChange={handleTelegramStatusChange}
+            />
           )}
 
           {activeTab === 'admin' && session.isSuperAdmin && (

@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Award,
   Bike,
@@ -24,10 +24,14 @@ import {
   resolveLoyaltyConfig,
 } from '../utils/posMath';
 import { TableQrModal } from './TableQrModal';
+import { TelegramSettingsCard } from './TelegramSettingsCard';
 
 interface SettingsViewProps {
   snapshot: StoreSnapshot;
   onNotify: (kind: 'success' | 'info' | 'warning' | 'error' | 'order', title: string, description?: string) => void;
+  focusSection?: 'telegram' | null;
+  onFocusSectionHandled?: () => void;
+  onTelegramStatusChange?: (connected: boolean) => void;
 }
 
 function resizeLogoToBase64(file: File, maxSize = 160): Promise<string> {
@@ -60,10 +64,32 @@ function resizeLogoToBase64(file: File, maxSize = 160): Promise<string> {
   });
 }
 
-export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
+export function SettingsView({
+  snapshot,
+  onNotify,
+  focusSection,
+  onFocusSectionHandled,
+  onTelegramStatusChange,
+}: SettingsViewProps) {
   const initialCommissions = resolveChannelCommissions(snapshot.store.channelCommissions);
   const initialLoyalty = resolveLoyaltyConfig(snapshot.store.loyaltyConfig);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [telegramHighlighted, setTelegramHighlighted] = useState(false);
+
+  useEffect(() => {
+    if (focusSection !== 'telegram') return;
+    setTelegramHighlighted(true);
+    const scrollTimer = window.setTimeout(() => {
+      const el = document.getElementById('telegram-notify-card');
+      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+    const clearHighlightTimer = window.setTimeout(() => setTelegramHighlighted(false), 2400);
+    onFocusSectionHandled?.();
+    return () => {
+      window.clearTimeout(scrollTimer);
+      window.clearTimeout(clearHighlightTimer);
+    };
+  }, [focusSection, onFocusSectionHandled]);
 
   const [name, setName] = useState(snapshot.store.name);
   const [address, setAddress] = useState(snapshot.store.address);
@@ -401,6 +427,14 @@ export function SettingsView({ snapshot, onNotify }: SettingsViewProps) {
 
   return (
     <div className="space-y-5 max-w-5xl">
+      <TelegramSettingsCard
+        storeId={snapshot.store.id}
+        storeName={snapshot.store.name}
+        onNotify={onNotify}
+        onStatusChange={onTelegramStatusChange}
+        highlighted={telegramHighlighted}
+      />
+
       <form onSubmit={handleSaveSettings} className="space-y-4">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           {/* Store Profile + Circular Invoice Logo */}
